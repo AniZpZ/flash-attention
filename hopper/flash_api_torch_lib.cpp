@@ -95,7 +95,8 @@ mha_fwd_get_scheduler_metadata(
         bool has_softcap,
         int num_splits,
         std::optional<bool> pack_gqa_,
-        int const sm_margin
+        int const sm_margin,
+        int const kv_scale_mode
 );
 
 namespace {
@@ -333,7 +334,60 @@ Tensor mha_fwd_get_scheduler_metadata_stable(
       has_softcap,
       narrow_int64_to_int(num_splits, "num_splits"),
       pack_gqa,
-      narrow_int64_to_int(sm_margin, "sm_margin"));
+      narrow_int64_to_int(sm_margin, "sm_margin"),
+      0);
+}
+
+Tensor mha_fwd_get_scheduler_metadata_v2_stable(
+    int64_t batch_size,
+    int64_t max_seqlen_q,
+    int64_t max_seqlen_k,
+    int64_t num_heads,
+    int64_t num_heads_k,
+    int64_t headdim,
+    int64_t headdim_v,
+    ScalarType qkv_dtype,
+    Tensor seqused_k,
+    std::optional<Tensor> cu_seqlens_q,
+    std::optional<Tensor> cu_seqlens_k,
+    std::optional<Tensor> cu_seqlens_k_new,
+    std::optional<Tensor> seqused_q,
+    std::optional<Tensor> leftpad_k,
+    std::optional<int64_t> page_size,
+    int64_t max_seqlen_k_new,
+    bool is_causal,
+    int64_t window_size_left,
+    int64_t window_size_right,
+    bool has_softcap,
+    int64_t num_splits,
+    std::optional<bool> pack_gqa,
+    int64_t sm_margin,
+    int64_t kv_scale_mode) {
+  return mha_fwd_get_scheduler_metadata(
+      narrow_int64_to_int(batch_size, "batch_size"),
+      narrow_int64_to_int(max_seqlen_q, "max_seqlen_q"),
+      narrow_int64_to_int(max_seqlen_k, "max_seqlen_k"),
+      narrow_int64_to_int(num_heads, "num_heads"),
+      narrow_int64_to_int(num_heads_k, "num_heads_k"),
+      narrow_int64_to_int(headdim, "headdim"),
+      narrow_int64_to_int(headdim_v, "headdim_v"),
+      qkv_dtype,
+      seqused_k,
+      cu_seqlens_q,
+      cu_seqlens_k,
+      cu_seqlens_k_new,
+      seqused_q,
+      leftpad_k,
+      narrow_optional_int(page_size),
+      narrow_int64_to_int(max_seqlen_k_new, "max_seqlen_k_new"),
+      is_causal,
+      narrow_int64_to_int(window_size_left, "window_size_left"),
+      narrow_int64_to_int(window_size_right, "window_size_right"),
+      has_softcap,
+      narrow_int64_to_int(num_splits, "num_splits"),
+      pack_gqa,
+      narrow_int64_to_int(sm_margin, "sm_margin"),
+      narrow_int64_to_int(kv_scale_mode, "kv_scale_mode"));
 }
 
 } // namespace
@@ -445,6 +499,32 @@ STABLE_TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
             "    int      num_splits,"
             "    bool?    pack_gqa,"
             "    int      sm_margin) -> Tensor");
+
+    ops.def("get_scheduler_metadata_v2("
+            "    int      batch_size,"
+            "    int      max_seqlen_q,"
+            "    int      max_seqlen_k,"
+            "    int      num_heads,"
+            "    int      num_heads_k,"
+            "    int      headdim,"
+            "    int      headdim_v,"
+            "    ScalarType qkv_dtype,"
+            "    Tensor   seqused_k,"
+            "    Tensor?  cu_seqlens_q,"
+            "    Tensor?  cu_seqlens_k,"
+            "    Tensor?  cu_seqlens_k_new,"
+            "    Tensor?  seqused_q,"
+            "    Tensor?  leftpad_k,"
+            "    int?     page_size,"
+            "    int      max_seqlen_k_new,"
+            "    bool     is_causal,"
+            "    int      window_size_left,"
+            "    int      window_size_right,"
+            "    bool     has_softcap,"
+            "    int      num_splits,"
+            "    bool?    pack_gqa,"
+            "    int      sm_margin,"
+            "    int      kv_scale_mode) -> Tensor");
 }
 
 STABLE_TORCH_LIBRARY_IMPL_EXPAND(TORCH_EXTENSION_NAME, CUDA, ops) {
@@ -452,6 +532,8 @@ STABLE_TORCH_LIBRARY_IMPL_EXPAND(TORCH_EXTENSION_NAME, CUDA, ops) {
     ops.impl("fwd_v2", TORCH_BOX(&mha_fwd_v2_stable));
     ops.impl("get_scheduler_metadata",
              TORCH_BOX(&mha_fwd_get_scheduler_metadata_stable));
+    ops.impl("get_scheduler_metadata_v2",
+             TORCH_BOX(&mha_fwd_get_scheduler_metadata_v2_stable));
 }
 
 REGISTER_EXTENSION(TORCH_EXTENSION_NAME);

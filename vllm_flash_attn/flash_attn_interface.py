@@ -109,11 +109,17 @@ def get_scheduler_metadata(
     num_splits=0,    # Can be tuned for speed
     pack_gqa=None,   # Can be tuned for speed
     sm_margin=0,     # Can be tuned if some SMs are used for communication
+    kv_scale_mode: int = KV_SCALE_MODE_NONE,
 ):
     cache_seqlens = maybe_contiguous(cache_seqlens)
     if headdim_v is None:
         headdim_v = headdim
-    scheduler_metadata = torch.ops._vllm_fa3_C.get_scheduler_metadata(
+    scheduler_op = (
+        torch.ops._vllm_fa3_C.get_scheduler_metadata
+        if kv_scale_mode == KV_SCALE_MODE_NONE
+        else torch.ops._vllm_fa3_C.get_scheduler_metadata_v2
+    )
+    scheduler_args = (
         batch_size, max_seqlen_q, max_seqlen_k, num_heads_q, num_heads_kv, headdim, headdim_v,
         qkv_dtype,
         cache_seqlens,
@@ -131,6 +137,9 @@ def get_scheduler_metadata(
         pack_gqa,
         sm_margin,
     )
+    if kv_scale_mode != KV_SCALE_MODE_NONE:
+        scheduler_args += (kv_scale_mode,)
+    scheduler_metadata = scheduler_op(*scheduler_args)
 
     return scheduler_metadata
 
@@ -321,6 +330,11 @@ def flash_attn_varlen_func(
         if kv_scale_mode == KV_SCALE_MODE_NONE:
             fwd_op = torch.ops._vllm_fa3_C.fwd
         else:
+            if kv_scale_cache is None or v_scale_base is None:
+                raise ValueError(
+                    "FA3 per-token-head KV scaling requires kv_scale_cache "
+                    "and v_scale_base"
+                )
             fwd_op = torch.ops._vllm_fa3_C.fwd_v2
             fwd_args += (kv_scale_cache, v_scale_base, kv_scale_mode)
         out, softmax_lse, _, _ = fwd_op(*fwd_args)

@@ -220,7 +220,10 @@ void run_mha_fwd_(Flash_fwd_params &params, cudaStream_t stream) {
     using T_out = std::conditional_t<!Is_FP8, T, cutlass::bfloat16_t>;
     CAUSAL_LOCAL_SWITCH(params.is_causal, params.is_local, Is_causal, Is_local, [&] {
         VCOLMAJOR_SWITCH(params.v_dim_stride != 1, V_colmajor_, [&] {
-            static constexpr bool V_colmajor = V_colmajor_ && sizeof(T) == 1;
+            // The per-token-head path requires the row-major V transpose
+            // pipeline. Keep its compile-time specialization row-major even
+            // when VCOLMAJOR_SWITCH instantiates both arms.
+            static constexpr bool V_colmajor = V_colmajor_ && sizeof(T) == 1 && !PerTokenHeadKV;
             VARLEN_SWITCH(params.cu_seqlens_q || params.cu_seqlens_k || params.seqused_q || params.seqused_k || params.leftpad_k, Varlen, [&] {
                 BOOL_SWITCH(use_one_mma_wg(params), Use_one_mma_wg_, [&] {
                     // Avoid over compiliation by making sure this only get set if it is actually used, i.e. we currently only support one mma wg for 64/128 head dim and hopper

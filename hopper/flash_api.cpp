@@ -614,12 +614,24 @@ mha_fwd_get_scheduler_metadata(
         bool has_softcap,
         int num_splits,
         std::optional<bool> pack_gqa_,
-        int const sm_margin
+        int const sm_margin,
+        int const kv_scale_mode
         ) {
 
     STD_TORCH_CHECK(qkv_dtype == ScalarType::Half || qkv_dtype == ScalarType::BFloat16 || qkv_dtype == ScalarType::Float8_e4m3fn,
                 "FlashAttention only supports fp16, bf16, and fp8_e4m3 data type");
     STD_TORCH_CHECK(num_heads % num_heads_k == 0, "Number of heads in key/value must divide number of heads in query");
+    STD_TORCH_CHECK(kv_scale_mode == static_cast<int>(KVScaleMode::None)
+                    || kv_scale_mode == static_cast<int>(KVScaleMode::FP8PerTokenHead),
+                    "Unsupported scheduler kv_scale_mode: ", kv_scale_mode);
+    if (kv_scale_mode == static_cast<int>(KVScaleMode::FP8PerTokenHead)) {
+        STD_TORCH_CHECK(qkv_dtype == ScalarType::Float8_e4m3fn,
+                        "FP8 per-token-head scheduling requires fp8_e4m3 QKV");
+        STD_TORCH_CHECK(headdim == 128 && headdim_v == 128,
+                        "FP8 per-token-head scheduling requires D=DV=128");
+        STD_TORCH_CHECK(page_size.has_value() && max_seqlen_k_new == 0,
+                        "FP8 per-token-head scheduling requires paged KV without append-KV");
+    }
 
     // Reset the parameters
     Flash_fwd_params params{};
@@ -674,7 +686,10 @@ mha_fwd_get_scheduler_metadata(
     // set to use in split heuristic
     params.num_splits_dynamic_ptr = reinterpret_cast<int*>(1);
 
-    params.pagedkv_tma = get_pagedkv_tma(params);
+    params.pagedkv_tma =
+        kv_scale_mode == static_cast<int>(KVScaleMode::FP8PerTokenHead)
+        ? false
+        : get_pagedkv_tma(params);
     params.num_splits = num_splits <= 0 ? get_num_splits(params) : num_splits;
     params.pack_gqa = pack_gqa_.has_value() ? pack_gqa_.value() : get_pack_gqa(params);
     // Always enable PackGQA for Split
@@ -1068,7 +1083,13 @@ mha_fwd(Tensor &q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens
     // Temporarily set num_splits_dynamic_ptr to 1 since get_num_splits checks it
     params.num_splits_dynamic_ptr = !use_prepare_varlen ? nullptr : reinterpret_cast<int*>(1);
 
-    params.pagedkv_tma = get_pagedkv_tma(params);
+    // The per-token-head scale sidecar is loaded through PagedKVManager and
+    // therefore must use the non-TMA paged-KV specialization. Decide this
+    // before split/PackGQA heuristics so all launch parameters agree.
+    params.pagedkv_tma =
+        kv_scale_mode == static_cast<int>(KVScaleMode::FP8PerTokenHead)
+        ? false
+        : get_pagedkv_tma(params);
     params.num_splits = num_splits <= 0 ? get_num_splits(params) : num_splits;
     // printf("Num splits = %d.\n", params.num_splits);
     params.pack_gqa = pack_gqa_.has_value() ? pack_gqa_.value() : get_pack_gqa(params);
@@ -1254,6 +1275,8 @@ mha_fwd(Tensor &q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens
         STD_TORCH_CHECK(params.arch == 90, "FP8 per-token-head KV scaling requires SM90 (FlashAttention-3)");
         STD_TORCH_CHECK(q_type == ScalarType::Float8_e4m3fn,
                         "FP8 per-token-head KV scaling requires q, k, and v to use fp8_e4m3");
+        STD_TORCH_CHECK(v.stride(-1) == 1,
+                        "FP8 per-token-head KV scaling requires row-major V");
         STD_TORCH_CHECK(head_size == 128 && head_size_v == 128,
                         "FP8 per-token-head KV scaling currently requires head_size=head_size_v=128");
         STD_TORCH_CHECK(paged_KV && !params.pagedkv_tma,
