@@ -64,7 +64,10 @@ mha_fwd(Tensor &q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens
         const std::optional<Tensor> &s_aux_,
         int const cp_world_size,
         int const cp_rank,
-        const std::optional<Tensor> &cp_tot_seqused_k
+        const std::optional<Tensor> &cp_tot_seqused_k,
+        const std::optional<Tensor> &kv_scale_cache,
+        const std::optional<Tensor> &v_scale_base,
+        int const kv_scale_mode
 );
 
 // Only applicable to the case where seqused_k (i.e. cache_seqlens) is available
@@ -193,7 +196,94 @@ std::vector<Tensor> mha_fwd_stable(
       s_aux,
       narrow_int64_to_int(cp_world_size, "cp_world_size"),
       narrow_int64_to_int(cp_rank, "cp_rank"),
-      cp_tot_seqused_k);
+      cp_tot_seqused_k,
+      std::nullopt,
+      std::nullopt,
+      0);
+}
+
+// Versioned forward ABI. Keep fwd frozen; new cache metadata is appended here so
+// downstream runtimes can probe the schema without depending on struct layout.
+std::vector<Tensor> mha_fwd_v2_stable(
+    Tensor q,
+    Tensor k,
+    Tensor v,
+    std::optional<Tensor> k_new,
+    std::optional<Tensor> v_new,
+    std::optional<Tensor> q_v,
+    std::optional<Tensor> out,
+    std::optional<Tensor> cu_seqlens_q,
+    std::optional<Tensor> cu_seqlens_k,
+    std::optional<Tensor> cu_seqlens_k_new,
+    std::optional<Tensor> seqused_q,
+    std::optional<Tensor> seqused_k,
+    std::optional<int64_t> max_seqlen_q,
+    std::optional<int64_t> max_seqlen_k,
+    std::optional<Tensor> page_table,
+    std::optional<Tensor> kv_batch_idx,
+    std::optional<Tensor> leftpad_k,
+    std::optional<Tensor> rotary_cos,
+    std::optional<Tensor> rotary_sin,
+    std::optional<Tensor> seqlens_rotary,
+    std::optional<Tensor> q_descale,
+    std::optional<Tensor> k_descale,
+    std::optional<Tensor> v_descale,
+    double softmax_scale,
+    bool is_causal,
+    int64_t window_size_left,
+    int64_t window_size_right,
+    double softcap,
+    bool is_rotary_interleaved,
+    std::optional<Tensor> scheduler_metadata,
+    int64_t num_splits,
+    std::optional<bool> pack_gqa,
+    int64_t sm_margin,
+    std::optional<Tensor> s_aux,
+    int64_t cp_world_size,
+    int64_t cp_rank,
+    std::optional<Tensor> cp_tot_seqused_k,
+    std::optional<Tensor> kv_scale_cache,
+    std::optional<Tensor> v_scale_base,
+    int64_t kv_scale_mode) {
+  return mha_fwd(
+      q, k, v,
+      k_new,
+      v_new,
+      q_v,
+      out,
+      cu_seqlens_q,
+      cu_seqlens_k,
+      cu_seqlens_k_new,
+      seqused_q,
+      seqused_k,
+      narrow_optional_int(max_seqlen_q),
+      narrow_optional_int(max_seqlen_k),
+      page_table,
+      kv_batch_idx,
+      leftpad_k,
+      rotary_cos,
+      rotary_sin,
+      seqlens_rotary,
+      q_descale,
+      k_descale,
+      v_descale,
+      narrow_double_to_float(softmax_scale, "softmax_scale"),
+      is_causal,
+      narrow_int64_to_int(window_size_left, "window_size_left"),
+      narrow_int64_to_int(window_size_right, "window_size_right"),
+      narrow_double_to_float(softcap, "softcap"),
+      is_rotary_interleaved,
+      scheduler_metadata,
+      narrow_int64_to_int(num_splits, "num_splits"),
+      pack_gqa,
+      narrow_int64_to_int(sm_margin, "sm_margin"),
+      s_aux,
+      narrow_int64_to_int(cp_world_size, "cp_world_size"),
+      narrow_int64_to_int(cp_rank, "cp_rank"),
+      cp_tot_seqused_k,
+      kv_scale_cache,
+      v_scale_base,
+      narrow_int64_to_int(kv_scale_mode, "kv_scale_mode"));
 }
 
 Tensor mha_fwd_get_scheduler_metadata_stable(
@@ -290,6 +380,47 @@ STABLE_TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
             "    int      cp_rank,"
             "    Tensor?  cp_tot_seqused_k) -> Tensor[]");
 
+    ops.def("fwd_v2(Tensor!  q,"
+            "    Tensor   k,"
+            "    Tensor   v,"
+            "    Tensor?  k_new,"
+            "    Tensor?  v_new,"
+            "    Tensor?  q_v,"
+            "    Tensor!? out,"
+            "    Tensor?  cu_seqlens_q,"
+            "    Tensor?  cu_seqlens_k,"
+            "    Tensor?  cu_seqlens_k_new,"
+            "    Tensor?  seqused_q,"
+            "    Tensor?  seqused_k,"
+            "    int?     max_seqlen_q,"
+            "    int?     max_seqlen_k,"
+            "    Tensor?  page_table,"
+            "    Tensor?  kv_batch_idx,"
+            "    Tensor?  leftpad_k,"
+            "    Tensor?  rotary_cos,"
+            "    Tensor?  rotary_sin,"
+            "    Tensor?  seqlens_rotary,"
+            "    Tensor?  q_descale,"
+            "    Tensor?  k_descale,"
+            "    Tensor?  v_descale,"
+            "    float    softmax_scale,"
+            "    bool     is_causal,"
+            "    int      window_size_left,"
+            "    int      window_size_right,"
+            "    float    softcap,"
+            "    bool     is_rotary_interleaved,"
+            "    Tensor?  scheduler_metadata,"
+            "    int      num_splits,"
+            "    bool?    pack_gqa,"
+            "    int      sm_margin,"
+            "    Tensor?  s_aux,"
+            "    int      cp_world_size,"
+            "    int      cp_rank,"
+            "    Tensor?  cp_tot_seqused_k,"
+            "    Tensor?  kv_scale_cache,"
+            "    Tensor?  v_scale_base,"
+            "    int      kv_scale_mode) -> Tensor[]");
+
     ops.def("get_scheduler_metadata("
             "    int      batch_size,"
             "    int      max_seqlen_q,"
@@ -318,6 +449,7 @@ STABLE_TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
 
 STABLE_TORCH_LIBRARY_IMPL_EXPAND(TORCH_EXTENSION_NAME, CUDA, ops) {
     ops.impl("fwd", TORCH_BOX(&mha_fwd_stable));
+    ops.impl("fwd_v2", TORCH_BOX(&mha_fwd_v2_stable));
     ops.impl("get_scheduler_metadata",
              TORCH_BOX(&mha_fwd_get_scheduler_metadata_stable));
 }

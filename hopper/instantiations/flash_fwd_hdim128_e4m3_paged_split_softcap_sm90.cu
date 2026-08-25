@@ -6,4 +6,5 @@
 
 #ifndef FLASHATTENTION_DISABLE_HDIM128
 template void run_mha_fwd_<90, cutlass::float_e4m3_t, 128, 128, true, true, true, true>(Flash_fwd_params &params, cudaStream_t stream);
+template void run_mha_fwd_<90, cutlass::float_e4m3_t, 128, 128, true, true, true, true, true>(Flash_fwd_params &params, cudaStream_t stream);
 #endif

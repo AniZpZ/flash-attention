@@ -39,6 +39,7 @@ KERNEL_IMPL_TEMPLATE_FWD_SM90 = """#include "flash_fwd_launch_template.h"
 
 #ifndef FLASHATTENTION_DISABLE_HDIM{HEAD_DIM}
 template void run_mha_fwd_<{ARCH}, {DTYPE}, {HEAD_DIM}, {HEAD_DIM_V}, {SPLIT}, {PAGEDKV}, {SOFTCAP}, {PACKGQA}>(Flash_fwd_params &params, cudaStream_t stream);
+{PER_TOKEN_HEAD_INSTANTIATION}
 #endif
 """
 
@@ -98,11 +99,19 @@ class Kernel:
             if self.sm == 90:
                 # Always enable PackGQA for PagedKV or Split to reduce compilation
                 packgqa = self.packgqa or self.paged_kv or self.split
+                per_token_head_instantiation = ""
+                if self.dtype == "e4m3" and self.head_dim == 128 and self.head_dim_v == 128 and self.paged_kv:
+                    per_token_head_instantiation = (
+                        f"template void run_mha_fwd_<{self.sm}, {DTYPE_MAP[self.dtype]}, 128, 128, "
+                        f"{str(self.split).lower()}, true, {str(self.softcap).lower()}, "
+                        f"{str(packgqa).lower()}, true>(Flash_fwd_params &params, cudaStream_t stream);"
+                    )
                 return KERNEL_IMPL_TEMPLATE_FWD_SM90.format(
                     ARCH=str(self.sm), DTYPE=DTYPE_MAP[self.dtype],
                     HEAD_DIM=self.head_dim, HEAD_DIM_V=self.head_dim_v,
                     SPLIT=str(self.split).lower(), PAGEDKV=str(self.paged_kv).lower(),
-                    SOFTCAP=str(self.softcap).lower(), PACKGQA=str(packgqa).lower()
+                    SOFTCAP=str(self.softcap).lower(), PACKGQA=str(packgqa).lower(),
+                    PER_TOKEN_HEAD_INSTANTIATION=per_token_head_instantiation,
                 )
             else:
                 # Always enable PackGQA for Sm8x to reduce compilation

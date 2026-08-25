@@ -28,9 +28,20 @@ namespace flash {
 
 using namespace cute;
 
+template <bool Enabled, int StorageSize>
+struct PerTokenHeadKVScaleStorage {};
+
+template <int StorageSize>
+struct PerTokenHeadKVScaleStorage<true, StorageSize> {
+    cute::array_aligned<float, StorageSize, 128> smem_k_scale;
+    cute::array_aligned<float, StorageSize, 128> smem_v_scale_load;
+    cute::array_aligned<float, StorageSize, 128> smem_v_scale;
+};
+
 template <int Stages, class ClusterShape_, class TileShape_MNK_, int kHeadDimV, class Element_, class ElementAccum_, class ArchTag_,
         bool Is_causal_, bool Is_local_, bool Has_softcap_, bool Varlen_, bool PagedKVNonTMA_, bool AppendKV_, bool HasQv_,
-        bool MmaPV_is_RS, bool IntraWGOverlap, bool PackGQA_, bool Split_, bool V_colmajor_, class ElementSAux_, int kBlockH_=1>
+        bool MmaPV_is_RS, bool IntraWGOverlap, bool PackGQA_, bool Split_, bool V_colmajor_, class ElementSAux_, int kBlockH_=1,
+        bool PerTokenHeadKV_=false>
 struct CollectiveMainloopFwdSm90 {
 
     static constexpr int kStages = Stages;
@@ -51,6 +62,7 @@ struct CollectiveMainloopFwdSm90 {
     static constexpr bool AppendKV = AppendKV_;
     static constexpr bool HasQv = HasQv_;
     static constexpr bool PackGQA = PackGQA_;
+    static constexpr bool PerTokenHeadKV = PerTokenHeadKV_;
     static constexpr bool PackGQA_TMA = PackGQA && kBlockH_ > 1;
     static constexpr bool Split = Split_;
     static constexpr bool V_colmajor = V_colmajor_;
@@ -71,6 +83,13 @@ struct CollectiveMainloopFwdSm90 {
     static constexpr int kBlockN = get<1>(TileShape_MNK{});
     static constexpr int kHeadDim = get<2>(TileShape_MNK{});
     static constexpr int kBlockH = kBlockH_;
+
+    static_assert(!PerTokenHeadKV || (Is_FP8 && PagedKVNonTMA && kHeadDim == 128 && kHeadDimV == 128),
+                  "Per-token-head KV scaling is specialized for paged FP8 D=DV=128");
+    static_assert(!PerTokenHeadKV || (!AppendKV && !HasQv),
+                  "Per-token-head KV scaling does not support append-KV or q_v");
+    static_assert(!PerTokenHeadKV || Transpose_V,
+                  "Per-token-head KV scaling requires the row-major FP8 V pipeline");
 
     using SeqlenInfo_t = flash::SeqlenInfoQKNewK<Varlen, AppendKV>;
     using BlockMN_t = flash::BlockMN<SeqlenInfo_t, kBlockM, kBlockN, Is_causal, Is_local, PackGQA, Split>;
@@ -174,6 +193,9 @@ struct CollectiveMainloopFwdSm90 {
 
     // Only for LargeHeadDimV where WG0 sends WG1 the scales
     using SmemLayoutScale = cute::Layout<cute::Shape<Int<kBlockM>, Int<kStages>>>;
+    // One scale per logical KV row and pipeline stage.
+    using SmemLayoutKVScale = Layout<Shape<Int<kBlockN>, Int<kStages>>,
+                                     Stride<_1, Int<kBlockN>>>;
 
     using SmemCopyAtomP = Copy_Atom<cute::SM90_U32x4_STSM_N, Element>;
 
@@ -255,6 +277,7 @@ struct CollectiveMainloopFwdSm90 {
     using ShapeRotary = cute::Shape<int32_t, int32_t>;  // (seqlen_ro, rotary_dim // 2)
     using StrideRotary = cute::Stride<int64_t, _1>;
     using StrideDescale = cute::Stride<int64_t, int64_t>;
+    using StrideKVScale = cute::Stride<int64_t, int64_t, int64_t>;
 
     using TMA_Q = decltype(make_tma_copy_A_sm90(
         GmemTiledCopyQ{},
@@ -312,11 +335,12 @@ struct CollectiveMainloopFwdSm90 {
 
     using SmemP_t = std::conditional_t<MmaPV_is_RS, cute::array<Element, 0>, cute::array_aligned<Element, cute::cosize_v<SmemLayoutP>, SmemAlignmentP>>;
     using SmemScale_t = std::conditional_t<!LargeHeadDimV, cute::array<float, 0>, cute::array_aligned<float, cute::cosize_v<SmemLayoutScale>, 128>>;
+    using KVScaleStorage = PerTokenHeadKVScaleStorage<PerTokenHeadKV, cute::cosize_v<SmemLayoutKVScale>>;
     using SmemQv_t = std::conditional_t<!HasQv, cute::array<Element, 0>, cute::array_aligned<Element, cute::cosize_v<SmemLayoutQv>, SmemAlignmentQv>>;
     // Sometimes even with SmemP_t = cute::array<Element, 0>, putting it in the TensorStorage struct causes
     // smem size to go from 227KB to 228KB and we get "invalid argument".
 
-    struct TensorStorageWithoutPNoTranspose : cute::aligned_struct<cute::max(SmemAlignmentQ, SmemAlignmentK, SmemAlignmentVtNoTranspose), _0> {
+    struct TensorStorageWithoutPNoTranspose : cute::aligned_struct<cute::max(SmemAlignmentQ, SmemAlignmentK, SmemAlignmentVtNoTranspose), _0>, KVScaleStorage {
         cute::array_aligned<Element, cute::cosize_v<SmemLayoutVt>, SmemAlignmentVtNoTranspose> smem_v;
         cute::array_aligned<Element, cute::cosize_v<SmemLayoutQ>, SmemAlignmentQ> smem_q;
         cute::array_aligned<Element, cute::cosize_v<SmemLayoutK>, SmemAlignmentK> smem_k;
@@ -324,7 +348,7 @@ struct CollectiveMainloopFwdSm90 {
         cute::array_aligned<ElementSAux, cute::cosize_v<SmemLayoutSAux>, 128> smem_s_aux;
     };
 
-    struct TensorStorageWithPNoTranspose : cute::aligned_struct<cute::max(SmemAlignmentQ, SmemAlignmentK, SmemAlignmentVtNoTranspose, SmemAlignmentP), _0> {
+    struct TensorStorageWithPNoTranspose : cute::aligned_struct<cute::max(SmemAlignmentQ, SmemAlignmentK, SmemAlignmentVtNoTranspose, SmemAlignmentP), _0>, KVScaleStorage {
         cute::array_aligned<Element, cute::cosize_v<SmemLayoutVt>, SmemAlignmentVtNoTranspose> smem_v;
         cute::array_aligned<Element, cute::cosize_v<SmemLayoutQ>, SmemAlignmentQ> smem_q;
         cute::array_aligned<Element, cute::cosize_v<SmemLayoutK>, SmemAlignmentK> smem_k;
@@ -332,7 +356,7 @@ struct CollectiveMainloopFwdSm90 {
         SmemP_t smem_p;
         cute::array_aligned<ElementSAux, cute::cosize_v<SmemLayoutSAux>, 128> smem_s_aux;
     };
-    struct TensorStorageWithPScaleNoTranspose : cute::aligned_struct<cute::max(SmemAlignmentQ, SmemAlignmentK, SmemAlignmentVtNoTranspose, SmemAlignmentP), _0> {
+    struct TensorStorageWithPScaleNoTranspose : cute::aligned_struct<cute::max(SmemAlignmentQ, SmemAlignmentK, SmemAlignmentVtNoTranspose, SmemAlignmentP), _0>, KVScaleStorage {
         cute::array_aligned<Element, cute::cosize_v<SmemLayoutVt>, SmemAlignmentVtNoTranspose> smem_v;
         cute::array_aligned<Element, cute::cosize_v<SmemLayoutQ>, SmemAlignmentQ> smem_q;
         cute::array_aligned<Element, cute::cosize_v<SmemLayoutK>, SmemAlignmentK> smem_k;
@@ -351,7 +375,7 @@ struct CollectiveMainloopFwdSm90 {
     static constexpr size_t SmemAlignmentVt = cutlass::detail::alignment_for_swizzle(SmemLayoutVt{});
     static constexpr size_t SmemAlignmentV = cutlass::detail::alignment_for_swizzle(SmemLayoutVtMma{});
     static_assert(SmemAlignmentVt >= 128 and SmemAlignmentV >= 128, "Require at least 128B alignment");
-    struct TensorStorageTransposeV : cute::aligned_struct<cute::max(SmemAlignmentQ, SmemAlignmentK, SmemAlignmentV), _0> {
+    struct TensorStorageTransposeV : cute::aligned_struct<cute::max(SmemAlignmentQ, SmemAlignmentK, SmemAlignmentV), _0>, KVScaleStorage {
         cute::array_aligned<Element, cute::cosize_v<SmemLayoutVtMma>, SmemAlignmentV> smem_v;
         cute::array_aligned<Element, cute::cosize_v<SmemLayoutVt>, SmemAlignmentVt> smem_vt;
         cute::array_aligned<Element, cute::cosize_v<SmemLayoutQ>, SmemAlignmentQ> smem_q;
@@ -416,6 +440,11 @@ struct CollectiveMainloopFwdSm90 {
         int const cp_world_size = 1;
         int const cp_rank = 0;
         int const* const cp_tot_seqused_k = nullptr;
+        // Appended to keep the common SM80/SM90 aggregate prefix stable.
+        float const* ptr_kv_scale_cache = nullptr;
+        StrideKVScale stride_kv_scale{};
+        float const* ptr_v_scale_base = nullptr;
+        int64_t stride_v_scale_base_head = 0;
     };
 
     // Device side kernel params
@@ -461,6 +490,10 @@ struct CollectiveMainloopFwdSm90 {
         float const softmax_scale_log2;
         float const* ptr_q_descale, *ptr_k_descale, *ptr_v_descale;
         StrideDescale const stride_q_descale, stride_k_descale, stride_v_descale;
+        float const* ptr_kv_scale_cache;
+        StrideKVScale const stride_kv_scale;
+        float const* ptr_v_scale_base;
+        int64_t const stride_v_scale_base_head;
         float const softcap_val;
         int const window_size_left, window_size_right;
         int const num_splits;
@@ -585,6 +618,8 @@ struct CollectiveMainloopFwdSm90 {
                 !Has_softcap ? float(args.softmax_scale * M_LOG2E) : float(args.softcap_val * M_LOG2E),
                 args.ptr_q_descale, args.ptr_k_descale, args.ptr_v_descale,
                 args.stride_q_descale, args.stride_k_descale, args.stride_v_descale,
+                args.ptr_kv_scale_cache, args.stride_kv_scale,
+                args.ptr_v_scale_base, args.stride_v_scale_base_head,
                 !Has_softcap ? 0.f : args.softmax_scale / args.softcap_val,
                 args.window_size_left, args.window_size_right,
                 !Split ? 1 : args.num_splits,
@@ -651,6 +686,27 @@ struct CollectiveMainloopFwdSm90 {
         Tensor sQ = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_q.data()), SmemLayoutQ{});
         Tensor sK = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_k.data()), SmemLayoutK{});
         Tensor sK_pi = as_position_independent_swizzle_tensor(sK);
+        Tensor sKScale = [&] {
+            if constexpr (PerTokenHeadKV) {
+                return make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_k_scale.data()), SmemLayoutKVScale{});
+            } else {
+                return make_tensor(make_smem_ptr(static_cast<float*>(nullptr)), SmemLayoutKVScale{});
+            }
+        }();
+        Tensor sVScaleLoad = [&] {
+            if constexpr (PerTokenHeadKV) {
+                return make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_v_scale_load.data()), SmemLayoutKVScale{});
+            } else {
+                return make_tensor(make_smem_ptr(static_cast<float*>(nullptr)), SmemLayoutKVScale{});
+            }
+        }();
+        Tensor sVScale = [&] {
+            if constexpr (PerTokenHeadKV) {
+                return make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_v_scale.data()), SmemLayoutKVScale{});
+            } else {
+                return make_tensor(make_smem_ptr(static_cast<float*>(nullptr)), SmemLayoutKVScale{});
+            }
+        }();
         // as_position_independent_swizzle_tensor makes address calculation easier when we do LDSM & STSM to transpose.
         // But it requires smem_vt and smem_v to be aligned to e.g 512 bytes.
         Tensor sVt = [&] {
@@ -792,6 +848,13 @@ struct CollectiveMainloopFwdSm90 {
                     tKgK_TMA(_, n_block_idx, bidb_kv_idx), tKsK_TMA(_, smem_pipe_write.index()));
             } else {
                 constexpr bool Seqlenk_mask = decltype(need_seqlenk_masking_type)::value;
+                if constexpr (PerTokenHeadKV) {
+                    paged_kv_manager.template load_kv_scale<0, Seqlenk_mask>(
+                        n_block, params.ptr_kv_scale_cache,
+                        get<0>(params.stride_kv_scale), get<1>(params.stride_kv_scale),
+                        get<2>(params.stride_kv_scale), bidh_kv,
+                        sKScale(_, smem_pipe_write.index()));
+                }
                 paged_kv_manager.template load_K<Seqlenk_mask>(n_block, sK_pi(_, _, smem_pipe_write.index()));
                 pipeline_k.producer_commit(smem_pipe_write, cutlass::arch::cpasync_barrier_arrive);
             }
@@ -806,6 +869,13 @@ struct CollectiveMainloopFwdSm90 {
                     tVgVt_TMA(_, n_block_idx, bidb_kv_idx), tVsVt_TMA(_, smem_pipe_write.index()));
             } else {
                 constexpr bool Seqlenk_mask = decltype(need_seqlenk_masking_type)::value;
+                if constexpr (PerTokenHeadKV) {
+                    paged_kv_manager.template load_kv_scale<1, Seqlenk_mask>(
+                        n_block, params.ptr_kv_scale_cache,
+                        get<0>(params.stride_kv_scale), get<1>(params.stride_kv_scale),
+                        get<2>(params.stride_kv_scale), bidh_kv,
+                        sVScaleLoad(_, smem_pipe_write.index()));
+                }
                 paged_kv_manager.template load_V<Seqlenk_mask>(n_block, sVcpasync(_, _, smem_pipe_write.index()));
                 pipeline_v_load.producer_commit(smem_pipe_write, cutlass::arch::cpasync_barrier_arrive);
             }
@@ -819,6 +889,13 @@ struct CollectiveMainloopFwdSm90 {
             pipeline_vt.consumer_wait(smem_pipe_read);
             pipeline_v.producer_acquire(smem_pipe_write);
             transpose_V(smem_pipe_write.index());
+            if constexpr (PerTokenHeadKV) {
+                #pragma unroll
+                for (int row = thread_idx; row < kBlockN; row += NumProducerThreads) {
+                    sVScale(row, smem_pipe_write.index()) =
+                        sVScaleLoad(row, smem_pipe_write.index());
+                }
+            }
             // SMEM fence to make sure V is transposed before math
             cutlass::arch::fence_view_async_shared();
             pipeline_v.producer_commit(smem_pipe_write);
@@ -1022,6 +1099,20 @@ struct CollectiveMainloopFwdSm90 {
 
         Tensor sQ = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_q.data()), SmemLayoutQ{});
         Tensor sK = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_k.data()), SmemLayoutK{});
+        Tensor sKScale = [&] {
+            if constexpr (PerTokenHeadKV) {
+                return make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_k_scale.data()), SmemLayoutKVScale{});
+            } else {
+                return make_tensor(make_smem_ptr(static_cast<float*>(nullptr)), SmemLayoutKVScale{});
+            }
+        }();
+        Tensor sVScale = [&] {
+            if constexpr (PerTokenHeadKV) {
+                return make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_v_scale.data()), SmemLayoutKVScale{});
+            } else {
+                return make_tensor(make_smem_ptr(static_cast<float*>(nullptr)), SmemLayoutKVScale{});
+            }
+        }();
         Tensor sV = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_v.data()), SmemLayoutVtMma{});
         Tensor sP = [&] {
             if constexpr (MmaPV_is_RS) {
@@ -1072,6 +1163,64 @@ struct CollectiveMainloopFwdSm90 {
         Tensor tSrV = wg_mma_qv.partition_fragment_B(sVMmaQV);
         Tensor tPsP = smem_thr_copy_P.partition_D(cute::as_position_independent_swizzle_tensor(sP));
 
+        // The QK accumulator coordinate tensor tells each MMA thread which KV columns it owns.
+        // K scale follows the K stage; V scale is copied from Vt staging into the V stage.
+        // Each value is read only when applied, avoiding a live scale fragment across GMMA.
+        Tensor cKVScale = cute::make_identity_tensor(select<0, 1>(TileShape_MNK{}));
+        auto thread_mma_qk_scale = tiled_mma_qk.get_thread_slice(thread_idx);
+        Tensor tScKVScale = thread_mma_qk_scale.partition_C(cKVScale);
+        Tensor tScKVScale_rowcol = make_tensor(
+            tScKVScale.data(), flash::convert_layout_acc_rowcol</*Transposed=*/false>(tScKVScale.layout()));
+        using KVScaleLayout = typename decltype(tScKVScale_rowcol)::layout_type;
+        static constexpr int KVScaleColumns = CUTE_STATIC_V(size<1>(KVScaleLayout{}));
+
+        float v_scale_base = 1.0f;
+        if constexpr (PerTokenHeadKV) {
+            if ((thread_idx & 31) == 0) {
+                v_scale_base = params.ptr_v_scale_base[
+                    static_cast<int64_t>(bidh_kv) * params.stride_v_scale_base_head];
+            }
+            v_scale_base = __shfl_sync(0xffffffff, v_scale_base, 0);
+            v_scale_base = fmaxf(v_scale_base, 0x1p-126f);
+        }
+        float const v_scale_base_inv = 1.0f / v_scale_base;
+
+        auto scale_score_columns = [&](auto& scores, int const stage) {
+            if constexpr (PerTokenHeadKV) {
+                Tensor scores_rowcol = make_tensor(
+                    scores.data(), flash::convert_layout_acc_rowcol</*Transposed=*/false>(scores.layout()));
+                using ScoresLayout = typename decltype(scores_rowcol)::layout_type;
+                static_assert(CUTE_STATIC_V(size<1>(ScoresLayout{})) == KVScaleColumns);
+                #pragma unroll
+                for (int ni = 0; ni < KVScaleColumns; ++ni) {
+                    int const col = get<1>(tScKVScale_rowcol(_0{}, ni));
+                    float const k_scale = sKScale(col, stage);
+                    #pragma unroll
+                    for (int mi = 0; mi < size<0>(scores_rowcol); ++mi) {
+                        scores_rowcol(mi, ni) *= k_scale;
+                    }
+                }
+            }
+        };
+
+        auto scale_probability_columns = [&](auto& probabilities, int const stage) {
+            if constexpr (PerTokenHeadKV) {
+                Tensor probabilities_rowcol = make_tensor(
+                    probabilities.data(), flash::convert_layout_acc_rowcol</*Transposed=*/false>(probabilities.layout()));
+                using ProbabilitiesLayout = typename decltype(probabilities_rowcol)::layout_type;
+                static_assert(CUTE_STATIC_V(size<1>(ProbabilitiesLayout{})) == KVScaleColumns);
+                #pragma unroll
+                for (int ni = 0; ni < KVScaleColumns; ++ni) {
+                    int const col = get<1>(tScKVScale_rowcol(_0{}, ni));
+                    float const v_scale_ratio = sVScale(col, stage) * v_scale_base_inv;
+                    #pragma unroll
+                    for (int mi = 0; mi < size<0>(probabilities_rowcol); ++mi) {
+                        probabilities_rowcol(mi, ni) *= v_scale_ratio;
+                    }
+                }
+            }
+        };
+
         // For storing scales to smem, only used when LargeHeadDimV
         auto thread_mma_pv = tiled_mma_pv.get_thread_slice(thread_idx);
         Tensor taccOcO = thread_mma_pv.partition_C(cute::make_identity_tensor(select<0, 1>(TileShape_MNK_PV{})));
@@ -1108,7 +1257,9 @@ struct CollectiveMainloopFwdSm90 {
         float softcap_val = params.softcap_val;
         if constexpr (Has_softcap && Is_FP8) {
             float const q_descale = params.ptr_q_descale == nullptr ? 1.0f : params.ptr_q_descale[bidb * get<0>(params.stride_q_descale) + bidh_kv * get<1>(params.stride_q_descale)];
-            float const k_descale = params.ptr_k_descale == nullptr ? 1.0f : params.ptr_k_descale[bidb * get<0>(params.stride_k_descale) + bidh_kv * get<1>(params.stride_k_descale)];
+            float const k_descale = PerTokenHeadKV
+                ? 1.0f
+                : (params.ptr_k_descale == nullptr ? 1.0f : params.ptr_k_descale[bidb * get<0>(params.stride_k_descale) + bidh_kv * get<1>(params.stride_k_descale)]);
             softcap_val *= q_descale * k_descale;
         }
         // Softcapping needs to happen before masking since if we apply after masking, softcapping
@@ -1214,6 +1365,7 @@ struct CollectiveMainloopFwdSm90 {
             consumer_wait(pipeline_k, smem_pipe_read);
             flash::gemm</*zero_init=*/true, /*wg_wait=*/-1>(tiled_mma_qk, tSrQ, tSrK(_, _, _, smem_pipe_read.index()), tSrS);
             warpgroup_wait<0>();
+            if constexpr (PerTokenHeadKV) { scale_score_columns(tSrS, smem_pipe_read.index()); }
             pipeline_k.consumer_release(smem_pipe_read);
             if constexpr (HasQv) {
                 shared_storage.pipelines.barrier_Qv.wait(work_idx % 2);
@@ -1227,6 +1379,8 @@ struct CollectiveMainloopFwdSm90 {
             // Don't need to store scales to send to WG1 (in the case of LargeHeadDimV) since it's 1.f
 
             softmax.template online_softmax</*Is_first=*/true, /*Check_inf=*/true>(tSrS);
+            if constexpr (PerTokenHeadKV) { consumer_wait(pipeline_v, smem_pipe_read); }
+            if constexpr (PerTokenHeadKV) { scale_probability_columns(tSrS, smem_pipe_read.index()); }
             if constexpr (Is_FP8 && !V_colmajor) { flash::permute_Cregs_fp8(tSrS); }
             Tensor tOrP_acc = make_tensor(tSrS.data(), flash::convert_layout_acc_Aregs<TiledMmaPV>(tSrS.layout()));
             Tensor tOrP = make_tensor_like<Element>(tOrP_acc);
@@ -1250,12 +1404,13 @@ struct CollectiveMainloopFwdSm90 {
                 warp_scheduler_barrier_sync();
                 flash::gemm</*zero_init=*/true, /*wg_wait=*/-1>(tiled_mma_qk, tSrQ, tSrK(_, _, _, smem_pipe_read.index()), tSrS);
                 if constexpr (RescaleOBeforeGemm) { softmax.rescale_o(tOrO, scores_scale); }
-                if constexpr(!HasQv) {
+                if constexpr(!HasQv && !PerTokenHeadKV) {
                     if (!UseSchedulerBarrier || warp_group_idx == 0) { consumer_wait(pipeline_v, smem_pipe_read_v); }
                 }
                 flash::gemm</*zero_init=*/false, /*wg_wait=*/-1>(tiled_mma_pv, cute::conditional_return<MmaPV_is_RS>(tOrP, tOsP), tOrV(_, _, _, smem_pipe_read_v.index()), tOrO);
                 warp_scheduler_barrier_arrive();
                 warpgroup_wait<1>();
+                if constexpr (PerTokenHeadKV) { scale_score_columns(tSrS, smem_pipe_read.index()); }
                 pipeline_k.consumer_release(smem_pipe_read);  // release K
                 if constexpr (HasQv) {
                     warpgroup_wait<0>();
@@ -1268,6 +1423,8 @@ struct CollectiveMainloopFwdSm90 {
                 cute::copy(softmax.template max_get_scale</*Is_first=*/false, Check_inf>(tSrS), scores_scale);
                 if constexpr (LargeHeadDimV) { store_scales(scores_scale, smem_pipe_read_v.index()); }
                 softmax.template online_softmax</*Is_first=*/false, Check_inf>(tSrS);
+                if constexpr (PerTokenHeadKV) { consumer_wait(pipeline_v, smem_pipe_read); }
+                if constexpr (PerTokenHeadKV) { scale_probability_columns(tSrS, smem_pipe_read.index()); }
                 if constexpr (!HasQv) {
                     warpgroup_wait<0>();
                     pipeline_v.consumer_release(smem_pipe_read_v);  // release V
@@ -1324,9 +1481,11 @@ struct CollectiveMainloopFwdSm90 {
             // Tell producers that smem_q is ready
             cutlass::arch::NamedBarrier::arrive(NumMmaThreadsQK + (Use_TMA_Q ? cutlass::NumThreadsPerWarp : NumProducerThreads), static_cast<uint32_t>(FwdNamedBarriers::QueryEmpty) /*id*/);
             if constexpr (RescaleOBeforeGemm) { softmax.rescale_o(tOrO, scores_scale); }
-            if constexpr (!HasQv) { consumer_wait(pipeline_v, smem_pipe_read); }
+            if constexpr (!HasQv && !PerTokenHeadKV) { consumer_wait(pipeline_v, smem_pipe_read); }
             flash::gemm</*zero_init=*/false, /*wg_wait=*/-1>(tiled_mma_pv, cute::conditional_return<MmaPV_is_RS>(tOrP, tOsP), tOrV(_, _, _, smem_pipe_read.index()), tOrO);
-            float const v_descale = !Is_FP8 || params.ptr_v_descale == nullptr ? 1.0f : params.ptr_v_descale[bidb * get<0>(params.stride_v_descale) + bidh_kv * get<1>(params.stride_v_descale)];
+            float const v_descale = PerTokenHeadKV
+                ? v_scale_base
+                : (!Is_FP8 || params.ptr_v_descale == nullptr ? 1.0f : params.ptr_v_descale[bidb * get<0>(params.stride_v_descale) + bidh_kv * get<1>(params.stride_v_descale)]);
             // cute::copy(softmax.finalize(v_descale), scores_scale);
             finalize_dispatch(scores_scale, v_descale);
             if constexpr (LargeHeadDimV) {
@@ -1355,6 +1514,7 @@ struct CollectiveMainloopFwdSm90 {
                 if constexpr (!HasQv) {
                     warp_scheduler_barrier_arrive();
                     warpgroup_wait<0>();
+                    if constexpr (PerTokenHeadKV) { scale_score_columns(tSrS, smem_pipe_read.index()); }
                     pipeline_k.consumer_release(smem_pipe_read);  // release K
                 } else {
                     if constexpr (Is_first_iter) {
@@ -1372,6 +1532,8 @@ struct CollectiveMainloopFwdSm90 {
                 Tensor scores_scale = softmax.template max_get_scale</*Is_first=*/Is_first_iter, Check_inf>(tSrS);
                 if constexpr (LargeHeadDimV && !Is_first_iter) { store_scales(scores_scale, smem_pipe_read_prev.index()); }
                 softmax.template online_softmax</*Is_first=*/Is_first_iter, Check_inf>(tSrS);
+                if constexpr (PerTokenHeadKV) { consumer_wait(pipeline_v, smem_pipe_read); }
+                if constexpr (PerTokenHeadKV) { scale_probability_columns(tSrS, smem_pipe_read.index()); }
                 if constexpr (Is_FP8 && !V_colmajor) { flash::permute_Cregs_fp8(tSrS); }
                 Tensor tOrP_acc = make_tensor(tSrS.data(), flash::convert_layout_acc_Aregs<TiledMmaPV>(tSrS.layout()));
                 Tensor tOrP = make_tensor_like<Element>(tOrP_acc);
@@ -1380,7 +1542,7 @@ struct CollectiveMainloopFwdSm90 {
                 if constexpr (!MmaPV_is_RS) { write_P_to_smem(tOrP); }
                 if constexpr (!Is_first_iter) { softmax.rescale_o(tOrO, scores_scale); }
                 if constexpr (!MmaPV_is_RS && !MmaPV_use_RS_WG1) { arrive_on_P_write_barrier(); }
-                if constexpr (!HasQv) { consumer_wait(pipeline_v, smem_pipe_read); }
+                if constexpr (!HasQv && !PerTokenHeadKV) { consumer_wait(pipeline_v, smem_pipe_read); }
                 warp_scheduler_barrier_sync();
                 if constexpr (!MmaPV_use_RS_WG1) {
                     flash::gemm</*zero_init=*/Is_first_iter, /*wg_wait=*/-1>(tiled_mma_pv, cute::conditional_return<MmaPV_is_RS>(tOrP, tOsP), tOrV(_, _, _, smem_pipe_read.index()), tOrO);
@@ -1429,7 +1591,9 @@ struct CollectiveMainloopFwdSm90 {
             warp_scheduler_barrier_arrive();
             // Tell producers that smem_q is ready
             cutlass::arch::NamedBarrier::arrive(NumMmaThreadsQK + (Use_TMA_Q ? cutlass::NumThreadsPerWarp : NumProducerThreads), static_cast<uint32_t>(FwdNamedBarriers::QueryEmpty) /*id*/);
-            float const v_descale = !Is_FP8 || params.ptr_v_descale == nullptr ? 1.0f : params.ptr_v_descale[bidb * get<0>(params.stride_v_descale) + bidh_kv * get<1>(params.stride_v_descale)];
+            float const v_descale = PerTokenHeadKV
+                ? v_scale_base
+                : (!Is_FP8 || params.ptr_v_descale == nullptr ? 1.0f : params.ptr_v_descale[bidb * get<0>(params.stride_v_descale) + bidh_kv * get<1>(params.stride_v_descale)]);
             // Tensor scores_scale = softmax.finalize(v_descale);
             Tensor scores_scale = make_tensor_like(softmax.row_max);
             finalize_dispatch(scores_scale, v_descale);

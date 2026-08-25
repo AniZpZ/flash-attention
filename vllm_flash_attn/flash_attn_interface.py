@@ -36,6 +36,8 @@ except ImportError as e:
 # isort: on
 
 DEFAULT_FA_VERSION = 2
+KV_SCALE_MODE_NONE = 0
+KV_SCALE_MODE_FP8_PER_TOKEN_HEAD = 1
 
 def _is_fa2_supported(device = None) -> Tuple[bool, Optional[str]]:
     if not FA2_AVAILABLE:
@@ -166,6 +168,9 @@ def flash_attn_varlen_func(
     cp_world_size=1,
     cp_rank=0,
     cp_tot_seqused_k=None,
+    kv_scale_cache=None,
+    v_scale_base=None,
+    kv_scale_mode: int = KV_SCALE_MODE_NONE,
 ):
     """dropout_p should be set to 0.0 during evaluation
     Supports multi-query and grouped-query attention (MQA/GQA) by passing in K, V with fewer heads
@@ -240,6 +245,9 @@ def flash_attn_varlen_func(
     dummy_cu_seqlens_k = torch.empty_like(cu_seqlens_q)
     
     if fa_version == 2:
+        if kv_scale_mode != KV_SCALE_MODE_NONE or kv_scale_cache is not None \
+                or v_scale_base is not None:
+            raise NotImplementedError("FA2 does not support per-token-head KV scales")
         if scheduler_metadata is not None and q_descale is not None \
             and k_descale is not None and v_descale is not None:
                 raise NotImplementedError(
@@ -276,7 +284,12 @@ def flash_attn_varlen_func(
         )
     elif fa_version == 3:
         assert alibi_slopes is None, "Alibi is not supported in FA3"
-        out, softmax_lse, _, _ = torch.ops._vllm_fa3_C.fwd(
+        if kv_scale_mode not in (
+            KV_SCALE_MODE_NONE,
+            KV_SCALE_MODE_FP8_PER_TOKEN_HEAD,
+        ):
+            raise ValueError(f"Unsupported kv_scale_mode: {kv_scale_mode}")
+        fwd_args = (
             q, k, v,
             None, None,       # k_new, v_new
             q_v,
@@ -305,6 +318,12 @@ def flash_attn_varlen_func(
             cp_rank,
             cp_tot_seqused_k,
         )
+        if kv_scale_mode == KV_SCALE_MODE_NONE:
+            fwd_op = torch.ops._vllm_fa3_C.fwd
+        else:
+            fwd_op = torch.ops._vllm_fa3_C.fwd_v2
+            fwd_args += (kv_scale_cache, v_scale_base, kv_scale_mode)
+        out, softmax_lse, _, _ = fwd_op(*fwd_args)
     else:
         raise ValueError(f"Unsupported FA version: {fa_version}")
     return (out, softmax_lse) if return_softmax_lse else out

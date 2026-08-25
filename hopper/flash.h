@@ -9,6 +9,13 @@
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
+enum class KVScaleMode : int {
+    None = 0,
+    FP8PerTokenHead = 1,
+};
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+
 struct Qkv_params {
     using index_t = int64_t;
     // The QKV matrices.
@@ -60,6 +67,20 @@ struct Flash_fwd_params : public Qkv_params {
     index_t k_descale_head_stride;
     index_t v_descale_batch_stride;
     index_t v_descale_head_stride;
+
+    // Dynamic FP8 KV-cache scaling. kv_scale_cache is laid out logically as
+    // (num_pages, num_kv_heads, page_size, 2), where the last dimension is
+    // {K scale, V scale}. Strides are in float elements. The cache writer must
+    // maintain v_scale_base[h] >= every live V scale for head h; the kernel
+    // applies V_scale / v_scale_base before the P->FP8 conversion and restores
+    // v_scale_base during final normalization.
+    float * __restrict__ kv_scale_cache_ptr;
+    float * __restrict__ v_scale_base_ptr;
+    index_t kv_scale_page_stride;
+    index_t kv_scale_head_stride;
+    index_t kv_scale_token_stride;
+    index_t v_scale_base_head_stride;
+    int kv_scale_mode;
 
     // The dimensions.
     int b, seqlen_q, seqlen_k, seqlen_knew, d, seqlen_q_rounded, seqlen_k_rounded, d_rounded, rotary_dim;
@@ -223,7 +244,8 @@ struct Flash_bwd_params : public Flash_fwd_params {
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
-template <int Arch, typename T, int kHeadDim, int kHeadDimV, bool Split, bool PagedKVNonTMA, bool Has_softcap, bool PackGQA>
+template <int Arch, typename T, int kHeadDim, int kHeadDimV, bool Split, bool PagedKVNonTMA,
+          bool Has_softcap, bool PackGQA, bool PerTokenHeadKV=false>
 void run_mha_fwd_(Flash_fwd_params &params, cudaStream_t stream);
 void prepare_varlen_num_blocks(Flash_fwd_params &params, cudaStream_t stream, bool packgqa, int blockM, int blockN, bool enable_pdl);
 template <int Arch, typename T, int kHeadDim, bool Has_softcap>

@@ -2,6 +2,8 @@ __version__ = "2.7.2.post1"
 
 # Use relative import to support build-from-source installation in vLLM
 from .flash_attn_interface import (
+    KV_SCALE_MODE_FP8_PER_TOKEN_HEAD,
+    KV_SCALE_MODE_NONE,
     flash_attn_varlen_func,
     get_scheduler_metadata,
     sparse_attn_func,

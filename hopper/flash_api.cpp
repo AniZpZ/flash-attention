@@ -299,6 +299,9 @@ void run_mha_fwd(Flash_fwd_params &params, cudaStream_t stream) {
     //     run_mha_fwd_<cutlass::half_t, kHeadSize>(params, stream);
     // });
     STD_TORCH_CHECK(params.num_splits >= 1);
+    STD_TORCH_CHECK(params.kv_scale_mode == static_cast<int>(KVScaleMode::None)
+                    || params.kv_scale_mode == static_cast<int>(KVScaleMode::FP8PerTokenHead),
+                    "Unsupported kv_scale_mode: ", params.kv_scale_mode);
     ARCH_SWITCH(params.arch, Arch, [&] {
         SPLIT_SWITCH(params.num_splits > 1, Split, [&] {
             PAGEDKV_SWITCH(params.page_table && !params.pagedkv_tma, PagedKVNonTMA, [&] {
@@ -404,7 +407,14 @@ void run_mha_fwd(Flash_fwd_params &params, cudaStream_t stream) {
                             if (params.d <= 96) { return run_mha_fwd_<90, cutlass::float_e4m3_t, 96, 96, Split, PagedKVNonTMA, Has_softcap, PackGQA>(params, stream); }
                             #endif
                             #ifndef FLASHATTENTION_DISABLE_HDIM128
-                            if (params.d <= 128) { return run_mha_fwd_<90, cutlass::float_e4m3_t, 128, 128, Split, PagedKVNonTMA, Has_softcap, PackGQA>(params, stream); }
+                            if (params.d <= 128) {
+                                if constexpr (PagedKVNonTMA) {
+                                    if (params.kv_scale_mode == static_cast<int>(KVScaleMode::FP8PerTokenHead)) {
+                                        return run_mha_fwd_<90, cutlass::float_e4m3_t, 128, 128, Split, true, Has_softcap, PackGQA, true>(params, stream);
+                                    }
+                                }
+                                return run_mha_fwd_<90, cutlass::float_e4m3_t, 128, 128, Split, PagedKVNonTMA, Has_softcap, PackGQA>(params, stream);
+                            }
                             #endif
                             #ifndef FLASHATTENTION_DISABLE_HDIM192
                             if (params.d <= 192) {
@@ -771,7 +781,10 @@ mha_fwd(Tensor &q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens
         const std::optional<Tensor> &s_aux_, // (h)
         int const cp_world_size,  // context parallelism (cp) world size
         int const cp_rank,         // cp rank
-        const std::optional<Tensor> &cp_tot_seqused_k_ // b. total seqused_k in cp world
+        const std::optional<Tensor> &cp_tot_seqused_k_, // b. total seqused_k in cp world
+        const std::optional<Tensor> &kv_scale_cache_, // (num_pages, h_k, page_size, 2): {K scale, V scale}
+        const std::optional<Tensor> &v_scale_base_, // (h_k), monotonic max V scale per KV head
+        int const kv_scale_mode
         ) {
 
     auto dprops = get_device_prop();
@@ -1231,6 +1244,51 @@ mha_fwd(Tensor &q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens
         } else {
             params.v_descale_ptr = nullptr;
         }
+    }
+
+    params.kv_scale_mode = kv_scale_mode;
+    if (kv_scale_mode == static_cast<int>(KVScaleMode::None)) {
+        STD_TORCH_CHECK(!kv_scale_cache_.has_value() && !v_scale_base_.has_value(),
+                        "kv_scale_cache and v_scale_base must be None when kv_scale_mode=0");
+    } else if (kv_scale_mode == static_cast<int>(KVScaleMode::FP8PerTokenHead)) {
+        STD_TORCH_CHECK(params.arch == 90, "FP8 per-token-head KV scaling requires SM90 (FlashAttention-3)");
+        STD_TORCH_CHECK(q_type == ScalarType::Float8_e4m3fn,
+                        "FP8 per-token-head KV scaling requires q, k, and v to use fp8_e4m3");
+        STD_TORCH_CHECK(head_size == 128 && head_size_v == 128,
+                        "FP8 per-token-head KV scaling currently requires head_size=head_size_v=128");
+        STD_TORCH_CHECK(paged_KV && !params.pagedkv_tma,
+                        "FP8 per-token-head KV scaling requires the non-TMA paged-KV path");
+        STD_TORCH_CHECK(!k_new_.has_value() && !v_new_.has_value(),
+                        "FP8 per-token-head KV scaling does not support k_new/v_new");
+        STD_TORCH_CHECK(!q_v_.has_value(), "FP8 per-token-head KV scaling does not support q_v");
+        STD_TORCH_CHECK(!k_descale_.has_value() && !v_descale_.has_value(),
+                        "k_descale and v_descale must be None with FP8 per-token-head KV scaling");
+        STD_TORCH_CHECK(kv_scale_cache_.has_value() && v_scale_base_.has_value(),
+                        "kv_scale_cache and v_scale_base are required when kv_scale_mode=1");
+
+        auto kv_scale_cache = kv_scale_cache_.value();
+        CHECK_DEVICE(kv_scale_cache);
+        STD_TORCH_CHECK(kv_scale_cache.scalar_type() == ScalarType::Float,
+                        "kv_scale_cache must have dtype torch.float32");
+        CHECK_SHAPE(kv_scale_cache, num_pages, num_heads_k, page_size, 2);
+        STD_TORCH_CHECK(kv_scale_cache.stride(3) == 1 && kv_scale_cache.stride(2) == 2,
+                        "kv_scale_cache must have interleaved {K,V} pairs (last stride=1, token stride=2)");
+        params.kv_scale_cache_ptr = kv_scale_cache.mutable_data_ptr<float>();
+        params.kv_scale_page_stride = kv_scale_cache.stride(0);
+        params.kv_scale_head_stride = kv_scale_cache.stride(1);
+        params.kv_scale_token_stride = kv_scale_cache.stride(2);
+
+        auto v_scale_base = v_scale_base_.value();
+        CHECK_DEVICE(v_scale_base);
+        STD_TORCH_CHECK(v_scale_base.scalar_type() == ScalarType::Float,
+                        "v_scale_base must have dtype torch.float32");
+        CHECK_SHAPE(v_scale_base, num_heads_k);
+        STD_TORCH_CHECK(v_scale_base.stride(0) == 1, "v_scale_base must be contiguous");
+        params.v_scale_base_ptr = v_scale_base.mutable_data_ptr<float>();
+        params.v_scale_base_head_stride = v_scale_base.stride(0);
+    } else {
+        STD_TORCH_CHECK(false, "Unsupported kv_scale_mode: ", kv_scale_mode,
+                        ". Supported values are 0 (none) and 1 (fp8_per_token_head)");
     }
 
     if(s_aux_.has_value()) {
@@ -1759,4 +1817,3 @@ mha_combine(const Tensor &out_partial,         // num_splits x batch_size x seql
 
     return {out, softmax_lse};
 }
-

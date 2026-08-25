@@ -152,6 +152,43 @@ struct PagedKVManager {
         if constexpr (First_iter && !KV_Same_Iter) { compute_V_ptr(); }
     };
 
+    // Load one component of an interleaved {K scale, V scale} pair for every logical KV row.
+    // This deliberately reuses tPrPageOffset populated by load_page_table(), so
+    // the scale sidecar does not repeat the page-table lookup or FastDivmod work.
+    // Exactly one producer thread owns each row in the permutation below.
+    template <int ScaleIdx, bool Seqlenk_mask=false, typename TensorScale>
+    CUTLASS_DEVICE
+    void load_kv_scale(const int n_block,
+                       float const* const ptr_kv_scale,
+                       int64_t const scale_page_stride,
+                       int64_t const scale_head_stride,
+                       int64_t const scale_token_stride,
+                       int const bidh,
+                       TensorScale &&sScale) {
+        static_assert(ScaleIdx == 0 || ScaleIdx == 1);
+        #pragma unroll
+        for (int i = 0; i < kPageEntryPerThread; ++i) {
+            int const row = i * NumThreads
+                + (thread_idx % kGmemThreadsPerRow) * (NumThreads / kGmemThreadsPerRow)
+                + (thread_idx / kGmemThreadsPerRow);
+            int const row_idx = n_block * kBlockN + row;
+            bool const valid = row < kBlockN && (!Seqlenk_mask || row_idx < seqlen_k);
+            if (valid) {
+                auto [page, page_offset] = tPrPageOffset[i];
+                float const* scale_ptr = ptr_kv_scale
+                    + static_cast<int64_t>(page) * scale_page_stride
+                    + static_cast<int64_t>(bidh) * scale_head_stride
+                    + static_cast<int64_t>(page_offset) * scale_token_stride;
+                sScale(row) = scale_ptr[ScaleIdx];
+            } else if (row < kBlockN) {
+                // Invalid score columns are masked later. Identity K scale and
+                // zero V scale also prevent uninitialized/NaN metadata from
+                // contaminating the probability fragment before PV.
+                sScale(row) = ScaleIdx == 0 ? 1.0f : 0.0f;
+            }
+        }
+    };
+
     template <bool First_iter=false>
     CUTLASS_DEVICE
     void load_page_table_TMA(const int n_block) {

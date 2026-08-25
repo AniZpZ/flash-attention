@@ -11,6 +11,7 @@ import torch
 from einops import rearrange, repeat
 
 from vllm_flash_attn.flash_attn_interface import (
+    KV_SCALE_MODE_FP8_PER_TOKEN_HEAD,
     flash_attn_varlen_func,
     flash_attn_with_kvcache,
     get_scheduler_metadata,
@@ -177,6 +178,81 @@ def ref_paged_attn(
         start_idx += query_len
 
     return torch.cat(outputs, dim=0)
+
+
+@pytest.mark.skipif(
+    not is_fa_version_supported(3),
+    reason="FA3 per-token-head KV scaling requires SM90",
+)
+@pytest.mark.parametrize("soft_cap", [None, 10.0])
+@pytest.mark.parametrize("num_splits", [1, 2])
+@torch.inference_mode()
+def test_fa3_fp8_per_token_head_paged_gqa(
+    soft_cap: Optional[float], num_splits: int
+) -> None:
+    """Covers all four D128 paged specializations: split x softcap."""
+    torch.set_default_device("cuda")
+    torch.cuda.manual_seed_all(0)
+
+    batch_size, block_size, num_kv_heads, num_query_heads, head_size = 2, 16, 2, 8, 128
+    kv_lens = [31, 47]
+    query_lens = [1, 1]
+    num_pages = 6
+    block_tables = torch.tensor([[0, 1, 2], [3, 4, 5]], dtype=torch.int32)
+
+    # Codes are generated directly in FP8; sidecar scales vary by 32x so the
+    # reference exercises both score-column and probability-column scaling.
+    q = (torch.randn(batch_size, num_query_heads, head_size) * 0.5).to(torch.float8_e4m3fn)
+    k_codes = (torch.randn(num_pages, block_size, num_kv_heads, head_size) * 0.5).to(torch.float8_e4m3fn)
+    v_codes = (torch.randn_like(k_codes, dtype=torch.float32) * 0.5).to(torch.float8_e4m3fn)
+
+    page_token = torch.arange(num_pages * block_size).view(num_pages, block_size, 1)
+    head = torch.arange(num_kv_heads).view(1, 1, num_kv_heads)
+    k_scales = 0.01 * torch.pow(2.0, ((page_token + head) % 6).float())
+    v_scales = 0.02 * torch.pow(2.0, ((2 * page_token + head) % 6).float())
+    kv_scale_cache = torch.empty(
+        num_pages, num_kv_heads, block_size, 2, dtype=torch.float32
+    )
+    kv_scale_cache[..., 0] = k_scales.permute(0, 2, 1)
+    kv_scale_cache[..., 1] = v_scales.permute(0, 2, 1)
+    v_scale_base = v_scales.amax(dim=(0, 1)).contiguous()
+
+    cu_query_lens = torch.tensor([0, 1, 2], dtype=torch.int32)
+    seqused_k = torch.tensor(kv_lens, dtype=torch.int32)
+    softmax_scale = head_size**-0.5
+    out = flash_attn_varlen_func(
+        q=q,
+        k=k_codes,
+        v=v_codes,
+        max_seqlen_q=1,
+        cu_seqlens_q=cu_query_lens,
+        max_seqlen_k=max(kv_lens),
+        seqused_k=seqused_k,
+        softmax_scale=softmax_scale,
+        causal=True,
+        softcap=0.0 if soft_cap is None else soft_cap,
+        block_table=block_tables,
+        q_descale=torch.ones(batch_size, num_kv_heads, dtype=torch.float32),
+        num_splits=num_splits,
+        fa_version=3,
+        kv_scale_cache=kv_scale_cache,
+        v_scale_base=v_scale_base,
+        kv_scale_mode=KV_SCALE_MODE_FP8_PER_TOKEN_HEAD,
+    )
+
+    k_dequant = k_codes.float() * k_scales.unsqueeze(-1)
+    v_dequant = v_codes.float() * v_scales.unsqueeze(-1)
+    ref_out = ref_paged_attn(
+        query=q.float(),
+        key_cache=k_dequant,
+        value_cache=v_dequant,
+        query_lens=query_lens,
+        kv_lens=kv_lens,
+        block_tables=block_tables,
+        scale=softmax_scale,
+        soft_cap=soft_cap,
+    )
+    torch.testing.assert_close(out.float(), ref_out, atol=3e-2, rtol=8e-2)
 
 
 @pytest.mark.parametrize("kv_lens", [[1328, 18, 463], [1, 54, 293, 70]])
