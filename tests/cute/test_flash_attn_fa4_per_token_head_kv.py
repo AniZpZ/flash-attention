@@ -13,6 +13,8 @@ import os
 import pytest
 import torch
 
+import flash_attn.cute.interface as fa_interface
+
 from flash_attn.cute.interface import _flash_attn_fwd
 from flash_attn.cute.testing import maybe_fake_tensor_mode
 
@@ -150,6 +152,11 @@ def _attention_ref(
     v: torch.Tensor,
     causal: bool,
     return_lse: bool = False,
+    softcap: float | None = None,
+    window_left: int | None = None,
+    window_right: int | None = None,
+    sink: torch.Tensor | None = None,
+    score_multiplier: float = 1.0,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     q_per_kv = q.shape[2] // k.shape[2]
     k = k.repeat_interleave(q_per_kv, dim=2)
@@ -157,16 +164,23 @@ def _attention_ref(
     scores = torch.einsum("bqhd,bkhd->bhqk", q.float(), k.float()) / math.sqrt(
         q.shape[-1]
     )
+    scores *= score_multiplier
+    if softcap is not None:
+        scores = torch.tanh(scores / softcap) * softcap
+    q_pos = torch.arange(q.shape[1], device=q.device)[:, None] + k.shape[1] - q.shape[1]
+    k_pos = torch.arange(k.shape[1], device=q.device)[None, :]
     if causal:
-        diagonal = k.shape[1] - q.shape[1] + 1
-        mask = torch.triu(
-            torch.ones(q.shape[1], k.shape[1], dtype=torch.bool, device=q.device),
-            diagonal=diagonal,
-        )
-        scores.masked_fill_(mask, -torch.inf)
-    probs = torch.softmax(scores, dim=-1)
+        scores.masked_fill_(k_pos > q_pos, -torch.inf)
+    if window_left is not None:
+        scores.masked_fill_(k_pos < q_pos - window_left, -torch.inf)
+    if window_right is not None:
+        scores.masked_fill_(k_pos > q_pos + window_right, -torch.inf)
+    lse = torch.logsumexp(scores, dim=-1)
+    if sink is not None:
+        lse = torch.logaddexp(lse, sink.float()[None, :, None])
+    probs = torch.exp(scores - lse[..., None]).nan_to_num()
     out = torch.einsum("bhqk,bkhd->bqhd", probs, v.float())
-    return (out, torch.logsumexp(scores, dim=-1)) if return_lse else out
+    return (out, lse) if return_lse else out
 
 
 @requires_sm100
@@ -410,20 +424,30 @@ def test_constant_scales_match_existing_static_descale(
 
 @requires_sm100_runtime
 @pytest.mark.parametrize(
-    "seqlen_q,num_splits,causal",
+    "seqlen_q,num_splits,causal,mode,seqlen_k",
     [
-        (1, 1, True),
-        (256, 2, True),
+        (1, 1, True, "plain", 384),
+        (256, 2, True, "plain", 384),
         # Persistent non-causal scheduling can move a CTA between heads. The
         # head-dependent V scales stress mailbox ownership across work tiles.
-        (384, 1, False),
+        (384, 1, False, "plain", 384),
+        (129, 2, False, "softcap", 384),
+        (129, 2, False, "local_sink", 384),
+        (16, 1, False, "score_mod", 384),
+        (1, 0, True, "plain", 16384),
     ],
 )
+@pytest.mark.parametrize("pack_gqa", [False, True])
 def test_variable_scales_match_dequantized_gqa_reference(
-    seqlen_q: int, num_splits: int, causal: bool
+    seqlen_q: int,
+    num_splits: int,
+    causal: bool,
+    mode: str,
+    seqlen_k: int,
+    pack_gqa: bool,
 ) -> None:
     torch.manual_seed(1)
-    batch, seqlen_k = 2, 384
+    batch = 2
     num_heads, num_kv_heads = 8, 2
     q_src = torch.randn(batch, seqlen_q, num_heads, HEAD_DIM, device="cuda") * 0.35
     k_src = torch.randn(batch, seqlen_k, num_kv_heads, HEAD_DIM, device="cuda")
@@ -437,7 +461,21 @@ def test_variable_scales_match_dequantized_gqa_reference(
     v_src = v_src * token_gain.flip(1) * head_gain.flip(2)
 
     q8 = q_src.to(torch.float8_e4m3fn)
-    q_descale = torch.ones(batch, num_kv_heads, dtype=torch.float32, device="cuda")
+    q_descale = torch.tensor(
+        [[0.5, 1.5], [1.25, 0.75]], dtype=torch.float32, device="cuda"
+    )
+    softcap = 2.0 if mode == "softcap" else None
+    window_left, window_right = (127, 0) if mode == "local_sink" else (None, None)
+    sink = (
+        torch.linspace(-1.0, 1.0, num_heads, dtype=torch.bfloat16, device="cuda")
+        if mode == "local_sink"
+        else None
+    )
+    score_mod = None
+    if mode == "score_mod":
+        from score_mod_definitions import score_mod_times_two
+
+        score_mod = score_mod_times_two
     k8, k_scale = _per_token_quant(k_src)
     v8, v_scale = _per_token_quant(v_src)
     k_cache, v_cache, scale_cache, page_table = _make_paged_cache(
@@ -451,17 +489,38 @@ def test_variable_scales_match_dequantized_gqa_reference(
         max_seqlen_q=seqlen_q,
         max_seqlen_k=seqlen_k,
         causal=causal,
-        pack_gqa=True,
+        pack_gqa=pack_gqa,
+        softcap=softcap,
+        window_size_left=window_left,
+        window_size_right=window_right,
+        learnable_sink=sink,
+        score_mod=score_mod,
         num_splits=num_splits,
         q_descale=q_descale,
         kv_scale_cache=scale_cache,
         kv_scale_mode="per_token_head",
         return_lse=True,
     )
-    q_ref = q8.float()
+    q_ref = (
+        q8.float()
+        * q_descale.repeat_interleave(num_heads // num_kv_heads, dim=1)[
+            :, None, :, None
+        ]
+    )
     k_ref = k8.float() * k_scale[..., None]
     v_ref = v8.float() * v_scale[..., None]
-    ref, lse_ref = _attention_ref(q_ref, k_ref, v_ref, causal=causal, return_lse=True)
+    ref, lse_ref = _attention_ref(
+        q_ref,
+        k_ref,
+        v_ref,
+        causal=causal,
+        return_lse=True,
+        softcap=softcap,
+        window_left=window_left,
+        window_right=window_right,
+        sink=sink,
+        score_multiplier=2.0 if mode == "score_mod" else 1.0,
+    )
 
     err = (out.float() - ref).abs()
     assert err.mean().item() < 0.05
@@ -470,105 +529,275 @@ def test_variable_scales_match_dequantized_gqa_reference(
 
 
 @requires_sm100_runtime
-def test_v_base_growth_ignores_poisoned_tail_scales() -> None:
-    """Exercise late base growth and ensure invalid scale slots cannot affect it."""
-    torch.manual_seed(3)
-    batch, seqlen_q, seqlen_k = 1, 1, 129
-    num_heads, num_kv_heads = 8, 2
-    q8 = (torch.randn(batch, seqlen_q, num_heads, HEAD_DIM, device="cuda") * 0.25).to(
-        torch.float8_e4m3fn
+@pytest.mark.parametrize(
+    "pack_gqa,num_heads,num_kv_heads", [(False, 4, 4), (True, 4, 2), (False, 4, 1)]
+)
+@pytest.mark.parametrize("case", ["outlier", "growth", "masked"])
+def test_weighted_v_base_regressions(
+    pack_gqa, num_heads, num_kv_heads, case, monkeypatch
+) -> None:
+    """Same inputs across 1/2/auto splits, including the review's counterexample."""
+    torch.manual_seed(13)
+    seqlen_k = 1024  # Auto splitting must actually select multiple splits.
+    seqlen_q = 128 if case == "masked" else 1
+    logits = torch.full((1, seqlen_k, num_kv_heads), -80.0, device="cuda")
+    logits[:, :128] = -7.0
+    logits[:, 0] = 0.0
+    logits[:, 128:256] = -20.0
+    scales_v = torch.full_like(logits, 0.01)
+    scales_v[:, 128:256] = 2.56
+    values = torch.zeros(1, seqlen_k, num_kv_heads, HEAD_DIM, device="cuda")
+    values[..., -1] = (
+        FP8_MAX  # Legal absmax writer scales, including zero target values.
     )
-    k8 = (
-        torch.randn(batch, seqlen_k, num_kv_heads, HEAD_DIM, device="cuda") * 0.25
-    ).to(torch.float8_e4m3fn)
-    v8 = (torch.randn_like(k8.float()) * 0.25).to(torch.float8_e4m3fn)
-    k_scale = torch.full(
-        (batch, seqlen_k, num_kv_heads), 0.01, dtype=torch.float32, device="cuda"
-    )
-    # N blocks are visited in reverse order. The one-token tail starts with a
-    # small base, then block 0 forces old_base/new_base correction by 256x.
-    v_scale = torch.full_like(k_scale, 0.256)
-    v_scale[:, 128] = 0.001
-    k_cache, v_cache, clean_scales, page_table = _make_paged_cache(
-        k8, v8, k_scale, v_scale
-    )
-    tail_page = page_table[0, 1].long()
-    q_descale = torch.ones(batch, num_kv_heads, dtype=torch.float32, device="cuda")
+    values[:, 1:128, :, :-1] = FP8_MAX
+    causal = case == "masked"
+    if case == "growth":
+        logits[:, :256] = 0.0
+        scales_v[:, :128] = 2.56
+        scales_v[:, 128:256] = 0.01
+        values[:, :128, :, :-1] = 0.0
+        values[:, 128:256, :, :-1] = FP8_MAX
+    elif case == "masked":
+        # Tail rows have no valid contribution for the early query rows. Each
+        # query must keep its own base, including across the mailbox to correction.
+        seqlen_k = 128
+        logits = torch.zeros_like(logits[:, :seqlen_k])
+        scales_v = scales_v[:, :seqlen_k].clone()
+        scales_v[:, -1] = 2.56
+        values = torch.full_like(values[:, :seqlen_k], FP8_MAX)
+
+    q_src = torch.zeros(1, seqlen_q, num_heads, HEAD_DIM, device="cuda")
+    q_src[..., 0] = 1.0
+    q = q_src.to(torch.float8_e4m3fn)
+    q_descale = torch.full((1, num_kv_heads), 2.0, device="cuda")
+    # softmax_scale=1 and nonunit Q descale produce exactly the requested logits.
+    scales_k = (logits.abs() / (2 * FP8_MAX)).clamp_min(SCALE_EPS)
+    keys = torch.zeros_like(values)
+    keys[..., 0] = logits.sign() * FP8_MAX
+    keys[..., -1] = FP8_MAX
+    k8, v8 = keys.to(q.dtype), values.to(q.dtype)
+    k, v, scales, table = _make_paged_cache(k8, v8, scales_k, scales_v)
     common = dict(
-        page_table=page_table,
+        page_table=table,
         seqused_k=torch.tensor([seqlen_k], dtype=torch.int32, device="cuda"),
         max_seqlen_q=seqlen_q,
         max_seqlen_k=seqlen_k,
-        causal=True,
-        pack_gqa=True,
+        softmax_scale=1.0,
         q_descale=q_descale,
-        kv_scale_mode="per_token_head",
+        pack_gqa=pack_gqa,
+        causal=causal,
+        return_lse=True,
     )
+    # _attention_ref includes 1/sqrt(D), so compensate only in its Q argument.
+    ref, lse_ref = _attention_ref(
+        q.float() * 2 * math.sqrt(HEAD_DIM),
+        k8.float() * scales_k[..., None],
+        v8.float() * scales_v[..., None],
+        causal=causal,
+        return_lse=True,
+    )
+    split_counts = []
+    combine = fa_interface._flash_attn_fwd_combine
 
-    out_clean, *_ = _flash_attn_fwd(
-        q8, k_cache, v_cache, kv_scale_cache=clean_scales, **common
-    )
-    # Poison in place so K, V, and scale keep sharing the same raw page.
-    clean_scales[tail_page, :, 1, 1:] = torch.nan
-    out_poisoned, *_ = _flash_attn_fwd(
-        q8, k_cache, v_cache, kv_scale_cache=clean_scales, **common
-    )
-    k_ref = k8.float() * k_scale[..., None]
-    v_ref = v8.float() * v_scale[..., None]
-    ref = _attention_ref(q8.float(), k_ref, v_ref, causal=True)
+    def record_combine(out_partial, *args, **kwargs):
+        split_counts.append(out_partial.shape[0])
+        return combine(out_partial, *args, **kwargs)
 
-    torch.testing.assert_close(out_poisoned, out_clean, rtol=0.0, atol=0.0)
-    err = (out_poisoned.float() - ref).abs()
-    assert err.mean().item() < 0.05
-    assert err.max().item() < 0.35
+    monkeypatch.setattr(fa_interface, "_flash_attn_fwd_combine", record_combine)
+    outputs = []
+    # Alternating scale strides in one process also exercises the compiled cache key.
+    separate_scales = scales.contiguous()
+    for splits, scale_view in (
+        (1, scales),
+        (2, separate_scales),
+        (0, scales),
+        (1, separate_scales),
+    ):
+        split_counts.clear()
+        out, lse, *_ = _flash_attn_fwd(
+            q, k, v, kv_scale_cache=scale_view, num_splits=splits, **common
+        )
+        if splits == 0 and case != "masked":
+            assert len(split_counts) == 1 and split_counts[0] > 1
+        torch.testing.assert_close(out.float(), ref, atol=0.015, rtol=0.01)
+        torch.testing.assert_close(lse, lse_ref, atol=0.003, rtol=0.001)
+        outputs.append(out.clone())
+    for out in outputs[1:]:
+        torch.testing.assert_close(out, outputs[0], atol=0.01, rtol=0.01)
+    if not causal:
+        # Noncausal page permutation must preserve the answer within FP8 rounding.
+        table.copy_(table.flip(1))
+        out, *_ = _flash_attn_fwd(
+            q, k, v, kv_scale_cache=scales, num_splits=1, **common
+        )
+        torch.testing.assert_close(out, outputs[0], atol=0.01, rtol=0.01)
 
 
 @requires_sm100_runtime
-def test_full_cuda_graph_replay() -> None:
-    """The reader allocates nothing and performs no host sync during replay."""
-    torch.manual_seed(2)
-    batch, seqlen_q, seqlen_k = 1, 1, 512
-    num_heads, num_kv_heads = 8, 2
-    q = torch.randn(
-        batch, seqlen_q, num_heads, HEAD_DIM, dtype=torch.float32, device="cuda"
-    ).to(torch.float8_e4m3fn)
-    k = torch.randn(
-        batch, seqlen_k, num_kv_heads, HEAD_DIM, dtype=torch.float32, device="cuda"
-    )
-    v = torch.randn_like(k)
-    k8, k_scale = _per_token_quant(k)
-    v8, v_scale = _per_token_quant(v)
-    k_cache, v_cache, scale_cache, page_table = _make_paged_cache(
-        k8, v8, k_scale, v_scale
-    )
-    q_descale = torch.ones(batch, num_kv_heads, dtype=torch.float32, device="cuda")
-    out = torch.empty(
-        batch, seqlen_q, num_heads, HEAD_DIM, dtype=torch.bfloat16, device="cuda"
-    )
-    kwargs = dict(
-        page_table=page_table,
-        max_seqlen_q=seqlen_q,
+@pytest.mark.parametrize("seqlen_k", [1, 127, 129])
+@pytest.mark.parametrize("num_splits", [1, 2])
+@pytest.mark.parametrize("poison_kind", ["scale", "payload", "both"])
+def test_poisoned_tail(seqlen_k, num_splits, poison_kind) -> None:
+    """Invalid physical V rows must not enter PV, even when they contain FP8 NaN."""
+    torch.manual_seed(3)
+    q = torch.ones(1, 1, 4, HEAD_DIM, device="cuda").to(torch.float8_e4m3fn)
+    src = torch.randn(1, seqlen_k, 2, HEAD_DIM, device="cuda")
+    k8, ks = _per_token_quant(src)
+    v8, vs = _per_token_quant(src * 0.5)
+    k, v, scales, table = _make_paged_cache(k8, v8, ks, vs)
+    common = dict(
+        page_table=table,
+        seqused_k=torch.tensor([seqlen_k], dtype=torch.int32, device="cuda"),
+        max_seqlen_q=1,
         max_seqlen_k=seqlen_k,
         causal=True,
         pack_gqa=True,
+        num_splits=num_splits,
+        q_descale=torch.ones(1, 2, device="cuda"),
+        kv_scale_cache=scales,
+    )
+    clean, *_ = _flash_attn_fwd(q, k, v, **common)
+    tail_page = table[0, -1].item()
+    tail_start = seqlen_k % PAGE_SIZE
+    if poison_kind in ("scale", "both"):
+        scales[tail_page, :, :, tail_start:] = torch.nan
+    if poison_kind in ("payload", "both"):
+        # copy_ works on an FP8 view without relying on FP8 fill/index kernels.
+        v[tail_page, tail_start:].copy_(
+            torch.full_like(v[tail_page, tail_start:].float(), torch.nan).to(v.dtype)
+        )
+    poisoned, *_ = _flash_attn_fwd(q, k, v, **common)
+    assert torch.isfinite(poisoned).all()
+    torch.testing.assert_close(poisoned, clean, rtol=0, atol=0)
+
+
+@requires_sm100_runtime
+@pytest.mark.parametrize("num_splits", [1, 2])
+def test_varlen_q_empty_rows_and_splits(num_splits) -> None:
+    torch.manual_seed(21)
+    q_lengths, k_lengths = [1, 129], [1, 127]
+    q = (torch.randn(sum(q_lengths), 4, HEAD_DIM, device="cuda") * 0.5).to(
+        torch.float8_e4m3fn
+    )
+    k8, ks = _per_token_quant(torch.randn(2, 127, 2, HEAD_DIM, device="cuda"))
+    v8, vs = _per_token_quant(torch.randn_like(k8.float()))
+    k, v, scales, table = _make_paged_cache(k8, v8, ks, vs)
+    descale = torch.tensor([[0.5, 1.25], [0.75, 1.5]], device="cuda")
+    out, lse, *_ = _flash_attn_fwd(
+        q,
+        k,
+        v,
+        page_table=table,
+        cu_seqlens_q=torch.tensor([0, 1, 130], dtype=torch.int32, device="cuda"),
+        seqused_k=torch.tensor(k_lengths, dtype=torch.int32, device="cuda"),
+        max_seqlen_q=129,
+        max_seqlen_k=127,
+        causal=True,
+        pack_gqa=True,
+        num_splits=num_splits,
+        q_descale=descale,
+        kv_scale_cache=scales,
+        return_lse=True,
+    )
+    offset = 0
+    for b, (sq, sk) in enumerate(zip(q_lengths, k_lengths)):
+        qr = (
+            q[None, offset : offset + sq].float()
+            * descale[b].repeat_interleave(2)[None, None, :, None]
+        )
+        ref, ref_lse = _attention_ref(
+            qr,
+            k8[b : b + 1, :sk].float() * ks[b : b + 1, :sk, :, None],
+            v8[b : b + 1, :sk].float() * vs[b : b + 1, :sk, :, None],
+            causal=True,
+            return_lse=True,
+        )
+        torch.testing.assert_close(
+            out[None, offset : offset + sq].float(), ref, atol=0.025, rtol=0.05
+        )
+        torch.testing.assert_close(
+            lse[None, :, offset : offset + sq], ref_lse, atol=0.003, rtol=0.001
+        )
+        if sq > sk:
+            assert torch.count_nonzero(out[offset : offset + sq - sk]).item() == 0
+        offset += sq
+
+
+@requires_sm100_runtime
+@pytest.mark.parametrize("batch,num_splits", [(1, 1), (2, 2), (2, 0)])
+def test_full_cuda_graph_replay(batch, num_splits) -> None:
+    """Replay must consume changed buffers and overwrite output on every invocation."""
+    torch.manual_seed(2)
+    seqlen_k, num_heads, num_kv_heads = 1024, 8, 2
+    # Real serving decode uses varlen Q with one query per request.
+    q = torch.randn(batch, num_heads, HEAD_DIM, device="cuda").to(torch.float8_e4m3fn)
+    k8, ks = _per_token_quant(
+        torch.randn(batch, seqlen_k, num_kv_heads, HEAD_DIM, device="cuda")
+    )
+    v8, vs = _per_token_quant(torch.randn_like(k8.float()))
+    k, v, scales, table = _make_paged_cache(k8, v8, ks, vs)
+    if batch > 1:
+        table[1, 0] = table[0, 0]  # Two requests initially share a prefix page.
+    lengths = torch.full((batch,), seqlen_k, dtype=torch.int32, device="cuda")
+    q_descale = torch.full((batch, num_kv_heads), 0.75, device="cuda")
+    out = torch.empty(q.shape, dtype=torch.bfloat16, device="cuda")
+    eager_out = torch.empty_like(out)
+    common = dict(
+        page_table=table,
+        cu_seqlens_q=torch.arange(batch + 1, dtype=torch.int32, device="cuda"),
+        seqused_k=lengths,
+        max_seqlen_q=1,
+        max_seqlen_k=seqlen_k,
+        causal=True,
+        pack_gqa=True,
+        num_splits=num_splits,
         q_descale=q_descale,
-        kv_scale_cache=scale_cache,
-        kv_scale_mode="per_token_head",
-        out=out,
+        kv_scale_cache=scales,
     )
     for _ in range(3):
-        _flash_attn_fwd(q, k_cache, v_cache, **kwargs)
+        _flash_attn_fwd(q, k, v, out=eager_out, **common)
     torch.cuda.synchronize()
-    eager_out = out.clone()
-
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        _flash_attn_fwd(q, k_cache, v_cache, **kwargs)
-    for _ in range(10):
+        _flash_attn_fwd(q, k, v, out=out, **common)
+    for step in range(100):
+        # Mutations preserve storage and descriptor addresses. The fresh eager
+        # buffer checks replay rather than comparing to capture-time output.
+        q.copy_(torch.randn_like(q.float()).to(q.dtype))
+        k.copy_(torch.randn_like(k.float()).to(k.dtype))
+        v.copy_((torch.randn_like(v.float()) + (step % 3 - 1)).to(v.dtype))
+        scales.copy_(torch.rand_like(scales) * 0.5 + 0.01)
+        table.copy_(table.roll(1, dims=1))
+        lengths.copy_(
+            torch.tensor(
+                [129 + (step * 73 + b * 31) % 896 for b in range(batch)],
+                dtype=torch.int32,
+                device="cuda",
+            )
+        )
+        _flash_attn_fwd(q, k, v, out=eager_out, **common)
+        out.fill_(torch.nan)
         graph.replay()
-    torch.cuda.synchronize()
-    assert torch.isfinite(out).all()
-    torch.testing.assert_close(out, eager_out, rtol=0.0, atol=0.0)
+        torch.cuda.synchronize()
+        assert torch.isfinite(out).all()
+        torch.testing.assert_close(out, eager_out, rtol=0, atol=0)
+        # Independent math check catches eager/replay sharing the same stale
+        # metadata bug, including short lengths that leave empty splits.
+        for b in range(batch):
+            length = lengths[b].item()
+            pages = table[b].long()
+            kd = k[pages].float() * scales[pages, :, 0].permute(0, 2, 1)[..., None]
+            vd = v[pages].float() * scales[pages, :, 1].permute(0, 2, 1)[..., None]
+            ref = _attention_ref(
+                q[b : b + 1, None].float() * 0.75,
+                kd.reshape(1, -1, num_kv_heads, HEAD_DIM)[:, :length],
+                vd.reshape(1, -1, num_kv_heads, HEAD_DIM)[:, :length],
+                causal=True,
+            )
+            torch.testing.assert_close(
+                out[b : b + 1, None].float(), ref, atol=0.02, rtol=0.05
+            )
 
 
 @requires_sm100

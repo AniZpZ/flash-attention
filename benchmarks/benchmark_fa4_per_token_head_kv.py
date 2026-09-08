@@ -8,8 +8,15 @@ PR B and must be included in the end-to-end serving gate described in
 
 import argparse
 import statistics
+import time
+import json
+import platform
+import importlib.metadata
+from unittest.mock import patch
 
 import torch
+
+import flash_attn.cute.interface as fa_interface
 
 from flash_attn.cute.interface import _flash_attn_fwd
 
@@ -135,26 +142,56 @@ def _percentile(samples: list[float], quantile: float) -> float:
     return ordered[lower] * (1.0 - weight) + ordered[upper] * weight
 
 
-def _time_ms(fn, warmup: int, repeat: int, cuda_graph: bool) -> tuple[float, float]:
+def _time_ms(fn, warmup: int, repeat: int, calls_per_sample: int) -> dict:
     for _ in range(warmup):
         fn()
     torch.cuda.synchronize()
-    if cuda_graph:
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            fn()
-        fn = graph.replay
-
-    samples = []
-    for _ in range(repeat):
-        start = torch.cuda.Event(enable_timing=True)
-        end = torch.cuda.Event(enable_timing=True)
+    # Capture the timing boundaries themselves: events recorded from Python
+    # outside replay would include idle-GPU host submission gaps. Each sample
+    # measures a batch of calls, so its p99 is a batch-average p99, not a
+    # single-request tail latency. Buffers are reused (warm-cache measurement).
+    start = torch.cuda.Event(enable_timing=True, external=True)
+    end = torch.cuda.Event(enable_timing=True, external=True)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
         start.record()
-        fn()
+        for _ in range(calls_per_sample):
+            fn()
         end.record()
-        end.synchronize()
-        samples.append(start.elapsed_time(end))
-    return statistics.median(samples), _percentile(samples, 0.99)
+    graph.replay()
+    torch.cuda.synchronize()
+    device_samples = []
+    for _ in range(repeat):
+        graph.replay()
+        torch.cuda.synchronize()
+        device_samples.append(start.elapsed_time(end) / calls_per_sample)
+
+    # Separately label serialized eager wall time, including dispatch and the
+    # completion wait. It must not be used for the attention-kernel 1.10x gate.
+    eager_samples = []
+    for _ in range(repeat):
+        begin = time.perf_counter()
+        fn()
+        torch.cuda.synchronize()
+        eager_samples.append((time.perf_counter() - begin) * 1000)
+    return {
+        "graph_batch_mean_p50_ms": statistics.median(device_samples),
+        "graph_batch_mean_p99_ms": _percentile(device_samples, 0.99),
+        "eager_wall_p50_ms": statistics.median(eager_samples),
+        "eager_wall_p99_ms": _percentile(eager_samples, 0.99),
+    }
+
+
+def _actual_splits(fn) -> int:
+    # Observe the workspace passed to combine in an untimed warmup. This also
+    # handles future heuristic changes without duplicating interface logic.
+    with patch.object(
+        fa_interface,
+        "_flash_attn_fwd_combine",
+        wraps=fa_interface._flash_attn_fwd_combine,
+    ) as combine:
+        fn()
+        return combine.call_args.args[0].shape[0] if combine.called else 1
 
 
 def run_case(args: argparse.Namespace, seqlen_q: int, batch: int) -> None:
@@ -232,21 +269,49 @@ def run_case(args: argparse.Namespace, seqlen_q: int, batch: int) -> None:
             **common,
         )
 
-    bf16_p50, bf16_p99 = _time_ms(bf16_fn, args.warmup, args.repeat, args.cuda_graph)
-    static_fp8_p50, static_fp8_p99 = _time_ms(
-        static_fp8_fn, args.warmup, args.repeat, args.cuda_graph
-    )
-    pth_p50, pth_p99 = _time_ms(pth_fn, args.warmup, args.repeat, args.cuda_graph)
-    workload = "decode" if seqlen_q == 1 else "prefill"
+    results = {}
+    for name, fn in (
+        ("bf16", bf16_fn),
+        ("static_fp8", static_fp8_fn),
+        ("pth_fp8", pth_fn),
+    ):
+        actual_splits = _actual_splits(fn)
+        results[name] = _time_ms(fn, args.warmup, args.repeat, args.calls_per_sample)
+        results[name]["actual_splits"] = actual_splits
+    p50 = "graph_batch_mean_p50_ms"
     print(
-        f"{workload},batch={batch},sq={seqlen_q},sk={args.seqlen_k},"
-        f"hq={args.num_heads},hkv={args.num_kv_heads},splits={args.num_splits},"
-        f"graph={int(args.cuda_graph)},bf16_p50_ms={bf16_p50:.4f},"
-        f"bf16_p99_ms={bf16_p99:.4f},static_fp8_p50_ms={static_fp8_p50:.4f},"
-        f"static_fp8_p99_ms={static_fp8_p99:.4f},pth_fp8_p50_ms={pth_p50:.4f},"
-        f"pth_fp8_p99_ms={pth_p99:.4f},"
-        f"pth_over_bf16_p50={pth_p50 / bf16_p50:.4f},"
-        f"pth_over_static_fp8_p50={pth_p50 / static_fp8_p50:.4f}"
+        json.dumps(
+            {
+                "workload": "decode" if seqlen_q == 1 else "prefill",
+                "batch": batch,
+                "sq": seqlen_q,
+                "sk": args.seqlen_k,
+                "hq": args.num_heads,
+                "hkv": args.num_kv_heads,
+                "requested_splits": args.num_splits,
+                "calls_per_sample": args.calls_per_sample,
+                "cache_policy": "reused buffers; warm cache; no claim of DRAM saturation",
+                "kv_bytes": {
+                    "bf16": 2
+                    * num_pages
+                    * PAGE_SIZE
+                    * args.num_kv_heads
+                    * HEAD_DIM
+                    * 2,
+                    "static_fp8": 2
+                    * num_pages
+                    * PAGE_SIZE
+                    * args.num_kv_heads
+                    * HEAD_DIM,
+                    "pth_fp8": num_pages * args.num_kv_heads * HEAD_SEGMENT_BYTES,
+                },
+                "timing": results,
+                "pth_over_bf16_graph_p50": results["pth_fp8"][p50]
+                / results["bf16"][p50],
+                "pth_over_static_fp8_graph_p50": results["pth_fp8"][p50]
+                / results["static_fp8"][p50],
+            }
+        )
     )
 
 
@@ -258,18 +323,49 @@ def main() -> None:
     parser.add_argument("--num-splits", type=int, default=1)
     parser.add_argument("--warmup", type=int, default=20)
     parser.add_argument("--repeat", type=int, default=100)
-    parser.add_argument("--cuda-graph", action="store_true")
+    parser.add_argument(
+        "--cuda-graph",
+        action="store_true",
+        help="Compatibility flag; graph and eager timings are always reported",
+    )
+    parser.add_argument("--calls-per-sample", type=int, default=32)
     args = parser.parse_args()
 
     if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
         raise RuntimeError("This benchmark requires Blackwell compute capability 10.x")
+    if min(args.seqlen_k, args.num_heads, args.num_kv_heads) < 1:
+        raise ValueError("Sequence length and head counts must be positive")
     if args.seqlen_k % PAGE_SIZE:
         raise ValueError("--seqlen-k must be divisible by 128")
     if args.num_heads % args.num_kv_heads:
         raise ValueError("--num-heads must be divisible by --num-kv-heads")
+    if args.calls_per_sample < 1:
+        raise ValueError("--calls-per-sample must be positive")
     if args.repeat < 1 or args.warmup < 0:
         raise ValueError("--repeat must be positive and --warmup must be non-negative")
 
+    packages = {}
+    for name in ("nvidia-cutlass-dsl", "quack-kernels", "flash-attn-4"):
+        try:
+            packages[name] = importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            packages[name] = "unavailable"
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    print(
+        json.dumps(
+            {
+                "environment": {
+                    "gpu": props.name,
+                    "sm_count": props.multi_processor_count,
+                    "compute_capability": torch.cuda.get_device_capability(),
+                    "torch": torch.__version__,
+                    "cuda": torch.version.cuda,
+                    "python": platform.python_version(),
+                    "packages": packages,
+                }
+            }
+        )
+    )
     for batch in (1, 4, 16):
         run_case(args, seqlen_q=1, batch=batch)
     run_case(args, seqlen_q=512, batch=1)

@@ -352,11 +352,14 @@ class FlashAttentionForwardSm100:
         """
 
         # Per-token-head KV scales use an independent three-stage 1D bulk-async
-        # pipeline. Reserve its storage before choosing the K/V stage count so
+        # pipeline. Reserve its storage, final row-base mailbox, and barriers
+        # before choosing the K/V stage count so
         # the feature cannot silently cross Blackwell's dynamic-SMEM limit.
         self.kv_scale_stage = 3 if self.per_token_head_kv else 1
         smem_size_kv_scale = (
-            self.kv_scale_stage * self.n_block_size * 2 * Float32.width // 8
+            (self.kv_scale_stage * self.n_block_size * 2 + self.q_stage * self.m_block_size)
+            * Float32.width // 8
+            + self.kv_scale_stage * 2 * Int64.width // 8
             if self.per_token_head_kv
             else 0
         )
@@ -769,16 +772,10 @@ class FlashAttentionForwardSm100:
                 ],
                 16,
             ]
-            # Keep the per-block reduction scratch separate from the final
-            # per-warp base mailbox. Otherwise softmax can start the next work
-            # tile and overwrite the previous tile before correction reads it.
-            sVScaleBlockMax: cute.struct.MemRange[
-                Float32, self.q_stage if self.per_token_head_kv else 0
-            ]
-            # Four slots per stage let each softmax warp publish its final base
-            # to the paired correction warp.
+            # A separate final-base mailbox per row, protected by the stats
+            # handshake until the paired correction thread has read it.
             sVScaleBase: cute.struct.MemRange[
-                Float32, self.q_stage * 4 if self.per_token_head_kv else 0
+                Float32, self.q_stage * self.m_block_size if self.per_token_head_kv else 0
             ]
             # CLC buffers placed here to utilize padding before sO's 1024-byte alignment.
             # This avoids adding bytes at the end when we're at the smem limit.
@@ -1132,17 +1129,12 @@ class FlashAttentionForwardSm100:
         sScale = storage.sScale.get_tensor(cute.make_layout(self.q_stage * self.m_block_size * 2))
         if const_expr(self.per_token_head_kv):
             sKVScale = storage.sKVScale.get_tensor(sKVScale_layout)
-            sVScaleBlockMax = storage.sVScaleBlockMax.get_tensor(cute.make_layout(self.q_stage))
-            sVScaleBase = storage.sVScaleBase.get_tensor(cute.make_layout(self.q_stage * 4))
-            kv_scale_barrier = pipeline_custom.NamedBarrier(
-                barrier_id=int(NamedBarrierFwdSm100.KVScaleStage0),
-                num_threads=cute.arch.WARP_SIZE * len(self.softmax0_warp_ids),
+            sVScaleBase = storage.sVScaleBase.get_tensor(
+                cute.make_layout(self.q_stage * self.m_block_size)
             )
         else:
             sKVScale = None
-            sVScaleBlockMax = None
             sVScaleBase = None
-            kv_scale_barrier = None
 
         thr_mma_qk = tiled_mma_qk.get_slice(mma_tile_coord_v)
         thr_mma_pv = tiled_mma_pv.get_slice(mma_tile_coord_v)
@@ -1363,9 +1355,7 @@ class FlashAttentionForwardSm100:
                 softmax_scale=softmax_scale,
                 descale_tensors=descale_tensors,
                 sKVScale=sKVScale,
-                sVScaleBlockMax=sVScaleBlockMax,
                 sVScaleBase=sVScaleBase,
-                kv_scale_barrier=kv_scale_barrier,
                 pipeline_kv_scale=pipeline_kv_scale,
                 thr_mma_qk=thr_mma_qk,
                 sScale=sScale,
@@ -1723,6 +1713,27 @@ class FlashAttentionForwardSm100:
             )
 
     @cute.jit
+    def zero_invalid_v(self, tiled_mma_pv: cute.TiledMma, sV: cute.Tensor, valid_tokens: Int32):
+        """Clear physical tail rows before PV: zero P alone cannot suppress NaN V.
+
+        Called by all lanes of the MMA warp after the V TMA wait and before its
+        first PV instruction. The stage remains owned until all PV uses finish.
+        """
+        if valid_tokens < self.n_block_size:
+            cV = tiled_mma_pv.get_slice(0).partition_B(
+                cute.make_identity_tensor((self.head_dim_v_padded, self.n_block_size))
+            )
+            assert cute.size(cV) == cute.size(sV)
+            sV_bytes = cute.make_tensor(cute.recast_ptr(sV.iterator, dtype=cutlass.Uint8), sV.layout)
+            for i in cutlass.range(cute.arch.lane_idx(), cute.size(sV), cute.arch.WARP_SIZE):
+                if cV[i][1] >= valid_tokens:
+                    sV_bytes[i] = cutlass.Uint8(0)
+            # Publish generic shared stores to the async UMMA proxy, then make
+            # every lane's stores visible before the elected lane issues MMA.
+            cute.arch.fence_view_async_shared()
+            cute.arch.sync_warp()
+
+    @cute.jit
     def mma(
         self,
         tiled_mma_qk: cute.ThrMma,
@@ -1907,6 +1918,11 @@ class FlashAttentionForwardSm100:
                     mma_kv_release_state = mma_kv_consumer_state.clone()
                     Vi_index, Vi_phase = mma_kv_consumer_state.index, mma_kv_consumer_state.phase
                     tOrVi = tOrV[None, None, None, Vi_index]
+                    if const_expr(self.per_token_head_kv):
+                        self.zero_invalid_v(
+                            tiled_mma_pv, sV[None, None, None, Vi_index],
+                            seqlen.seqlen_k - (n_block_max - 1 - i) * self.n_block_size,
+                        )
                     for stage in cutlass.range_constexpr(self.q_stage):
                         # 2. acquire corrected O0/O1_partial and P0 / P1
                         # For the first iteration in this work tile, waiting for O0/O1_partial
@@ -1976,6 +1992,11 @@ class FlashAttentionForwardSm100:
                 pipeline_kv.consumer_wait(mma_kv_consumer_state)
                 Vi_index, Vi_phase = mma_kv_consumer_state.index, mma_kv_consumer_state.phase
                 tOrVi = tOrV[None, None, None, Vi_index]
+                if const_expr(self.per_token_head_kv):
+                    self.zero_invalid_v(
+                        tiled_mma_pv, sV[None, None, None, Vi_index],
+                        seqlen.seqlen_k - n_block_min * self.n_block_size,
+                    )
                 for stage in cutlass.range_constexpr(self.q_stage):
                     # 2. acquire corrected Oi_partial and Pi
                     pipeline_s_p_o.producer_acquire_w_index_phase(stage, P_full_O_rescaled_phase)
@@ -2050,9 +2071,7 @@ class FlashAttentionForwardSm100:
         softmax_scale: Float32 | None,
         descale_tensors: Optional[DescaleTensors],
         sKVScale: Optional[cute.Tensor],
-        sVScaleBlockMax: Optional[cute.Tensor],
         sVScaleBase: Optional[cute.Tensor],
-        kv_scale_barrier: Optional[pipeline.NamedBarrier],
         pipeline_kv_scale: Optional[pipeline.PipelineAsync],
         thr_mma_qk: cute.ThrMma,
         tStS: cute.Tensor,  # ((TILE_M, TILE_N), 1, 1, q_stage)
@@ -2261,8 +2280,6 @@ class FlashAttentionForwardSm100:
                 tStP_r2t=tStP_r2t,
                 sScale=sScale,
                 sKVScale=sKVScale,
-                sVScaleBlockMax=sVScaleBlockMax,
-                kv_scale_barrier=kv_scale_barrier,
                 pipeline_kv_scale=pipeline_kv_scale,
                 stage=stage,
                 batch_idx=batch_idx,
@@ -2322,8 +2339,8 @@ class FlashAttentionForwardSm100:
                         sScale[
                             tidx + stage * self.m_block_size + self.q_stage * self.m_block_size
                         ] = softmax.row_max[0]
-                    if const_expr(self.per_token_head_kv) and cute.arch.lane_idx() == 0:
-                        sVScaleBase[stage * 4 + warp_idx] = softmax.v_scale_base[0]
+                    if const_expr(self.per_token_head_kv):
+                        sVScaleBase[tidx + stage * self.m_block_size] = softmax.v_scale_base[0]
                     # if tidx == 0:
                     #     cute.printf("softmax row sum stage %d: %f, row_max = %f\n", stage, softmax.row_sum[0], softmax.row_max[0])
                     # See block_sparse_utils.py NOTE [SM100 block-sparse empty tiles: mbarrier contract].
@@ -2427,8 +2444,8 @@ class FlashAttentionForwardSm100:
                         sScale[
                             tidx + stage * self.m_block_size + self.q_stage * self.m_block_size
                         ] = softmax.row_max[0]
-                    if const_expr(self.per_token_head_kv) and cute.arch.lane_idx() == 0:
-                        sVScaleBase[stage * 4 + warp_idx] = softmax.v_scale_base[0]
+                    if const_expr(self.per_token_head_kv):
+                        sVScaleBase[tidx + stage * self.m_block_size] = softmax.v_scale_base[0]
                     # pipeline_sm_stats.producer_commit_w_index(stage)
                     sm_stats_barrier.arrive_w_index(index=stage * 4 + warp_idx)
 
@@ -2485,8 +2502,6 @@ class FlashAttentionForwardSm100:
         tStP_r2t: cute.Tensor,
         sScale: cute.Tensor,
         sKVScale: Optional[cute.Tensor],
-        sVScaleBlockMax: Optional[cute.Tensor],
-        kv_scale_barrier: Optional[pipeline.NamedBarrier],
         pipeline_kv_scale: Optional[pipeline.PipelineAsync],
         stage: int | Int32,
         batch_idx: Int32,
@@ -2532,8 +2547,6 @@ class FlashAttentionForwardSm100:
 
         if cutlass.const_expr(self.per_token_head_kv):
             assert sKVScale is not None
-            assert sVScaleBlockMax is not None
-            assert kv_scale_barrier is not None
             assert pipeline_kv_scale is not None
             assert kv_scale_consumer_state is not None
 
@@ -2541,51 +2554,6 @@ class FlashAttentionForwardSm100:
             # tile. Both softmax WGs wait on and consume the same bulk-async stage.
             pipeline_kv_scale.consumer_wait(kv_scale_consumer_state)
             kv_scale_stage = kv_scale_consumer_state.index
-
-            # Warp 0 reduces the valid V scales. Tail entries are deliberately
-            # ignored: cache slots beyond seqlen_k need not have been written.
-            if warp_idx == 0:
-                lane_idx = cute.arch.lane_idx()
-                token_base = n_block * self.n_block_size
-                v_scale_0 = (
-                    sKVScale[lane_idx, 1, kv_scale_stage]
-                    if token_base + lane_idx < seqlen.seqlen_k
-                    else Float32(0.0)
-                )
-                v_scale_1 = (
-                    sKVScale[lane_idx + 32, 1, kv_scale_stage]
-                    if token_base + lane_idx + 32 < seqlen.seqlen_k
-                    else Float32(0.0)
-                )
-                v_scale_2 = (
-                    sKVScale[lane_idx + 64, 1, kv_scale_stage]
-                    if token_base + lane_idx + 64 < seqlen.seqlen_k
-                    else Float32(0.0)
-                )
-                v_scale_3 = (
-                    sKVScale[lane_idx + 96, 1, kv_scale_stage]
-                    if token_base + lane_idx + 96 < seqlen.seqlen_k
-                    else Float32(0.0)
-                )
-                v_scale_max = utils.fmax(v_scale_0, v_scale_1, v_scale_2)
-                v_scale_max = utils.fmax(v_scale_max, v_scale_3)
-                v_scale_max = cute.arch.warp_reduction_max(v_scale_max, threads_in_group=32)
-                if lane_idx == 0:
-                    sVScaleBlockMax[stage] = v_scale_max
-            kv_scale_barrier.arrive_and_wait_w_index(stage)
-
-            assert softmax.v_scale_base is not None
-            correction_v_scale = Float32(1.0)
-            v_scale_base_old = softmax.v_scale_base[0]
-            v_scale_base_new = utils.fmax(v_scale_base_old, sVScaleBlockMax[stage])
-            if cutlass.const_expr(is_first):
-                # The writer guarantees strictly positive scales for valid
-                # tokens. Keep a safe identity for an all-invalid defensive case.
-                v_scale_base_new = v_scale_base_new if v_scale_base_new > 0.0 else Float32(1.0)
-            else:
-                correction_v_scale = v_scale_base_old / v_scale_base_new
-            softmax.v_scale_base[0] = v_scale_base_new
-            v_scale_inv = cute.arch.rcp_approx(v_scale_base_new)
 
         # Wait for Si
         pipeline_s_p_o.consumer_wait_w_index_phase(stage, mma_si_consumer_phase)
@@ -2614,11 +2582,24 @@ class FlashAttentionForwardSm100:
         if const_expr(mask_fn is not None):
             mask_fn(tSrS_t2r, n_block=n_block)
         row_max, acc_scale = softmax.update_row_max(tSrS_t2r.load(), is_first)
-        correction_scale = (
-            acc_scale * correction_v_scale
-            if cutlass.const_expr(self.per_token_head_kv)
-            else acc_scale
-        )
+        correction_scale = acc_scale
+        if const_expr(self.per_token_head_kv):
+            softmax.scale_subtract_rowmax(tSrS_t2r, row_max)
+            softmax.apply_exp2(
+                tSrS_t2r,
+                ex2_emu_freq=self.ex2_emu_freq,
+                ex2_emu_start_frg=self.ex2_emu_start_frg,
+            )
+            # Preserve the ordinary softmax denominator before replacing exp
+            # with the row-normalized, attention-weighted V probabilities.
+            softmax.update_row_sum(tSrS_t2r.load(), acc_scale, is_first)
+            correction_scale = softmax.apply_value_scale(
+                tSrS_t2r,
+                sKVScale[None, 1, kv_scale_stage],
+                tScS_t2r,
+                acc_scale,
+                cutlass.min(seqlen.seqlen_k - n_block * self.n_block_size, self.n_block_size),
+            )
 
         if const_expr(not is_first):
             # tSrScale_r2t = cute.make_rmem_tensor(thr_tmem_store_scale.partition_S(tScScale).shape, Float32)
@@ -2631,8 +2612,8 @@ class FlashAttentionForwardSm100:
         # pipeline_sm_stats.producer_commit_w_index(stage)
         sm_stats_barrier.arrive_w_index(index=stage * 4 + warp_idx)
 
-        # if thread_idx == 0 and stage == 0: cute.print_tensor(tSrS_t2r)
-        softmax.scale_subtract_rowmax(tSrS_t2r, row_max)
+        if const_expr(not self.per_token_head_kv):
+            softmax.scale_subtract_rowmax(tSrS_t2r, row_max)
         # Sequence barrier wait
         if const_expr(self.s0_s1_barrier):
             pipeline_s0_s1_sequence.sync_object_full.wait(stage, s0_s1_sequence_phase)
@@ -2644,25 +2625,7 @@ class FlashAttentionForwardSm100:
         )
         # softmax.scale_apply_exp2_convert(tSrS_t2r, row_max, tSrP_r2t)
         if cutlass.const_expr(self.per_token_head_kv):
-            # The softmax denominator is the sum of unscaled exp values. Update
-            # it before normalizing P for the FP8 P@V MMA.
-            softmax.apply_exp2(
-                tSrS_t2r,
-                ex2_emu_freq=self.ex2_emu_freq,
-                ex2_emu_start_frg=self.ex2_emu_start_frg,
-            )
-            softmax.update_row_sum(tSrS_t2r.load(), acc_scale, is_first)
-            softmax.apply_value_scale_convert(
-                tSrS_t2r,
-                tSrP_r2t,
-                sKVScale[None, 1, kv_scale_stage],
-                tScS_t2r,
-                v_scale_inv,
-                cutlass.min(
-                    seqlen.seqlen_k - n_block * self.n_block_size,
-                    self.n_block_size,
-                ),
-            )
+            tSrP_r2t.store(tSrS_t2r.load().to(tSrP_r2t.element_type))
         else:
             softmax.apply_exp2_convert(
                 tSrS_t2r,
@@ -2884,11 +2847,11 @@ class FlashAttentionForwardSm100:
                         row_max = sScale[tidx + stage * self.m_block_size + self.q_stage * self.m_block_size]
                     else:
                         row_max = None
-                    # Read the per-warp mailbox before releasing the stats
+                    # Read the per-row mailbox before releasing the stats
                     # stage. The release lets softmax start the next work tile,
                     # which is then allowed to overwrite this mailbox.
                     if const_expr(self.per_token_head_kv):
-                        v_scale_base = sVScaleBase[stage * 4 + warp_idx]
+                        v_scale_base = sVScaleBase[tidx + stage * self.m_block_size]
                     pipeline_sm_stats.consumer_release_w_index(stage)
                     if const_expr(learnable_sink is not None):
                         LOG2_E = math.log2(math.e)

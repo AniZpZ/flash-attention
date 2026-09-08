@@ -443,52 +443,40 @@ class SoftmaxSm100(Softmax):
                         )
 
     @cute.jit
-    def apply_value_scale_convert(
+    def apply_value_scale(
         self,
         acc_S_row_exp: cute.Tensor,
-        acc_S_row_converted: cute.Tensor,
         value_scale: cute.Tensor,
         value_scale_indices: cute.Tensor,
-        value_scale_inv: Float32,
+        acc_scale: Float32,
         valid_tokens: Int32,
-    ):
-        """Scale FP32 probabilities for P@V, then convert to the MMA dtype.
+    ) -> Float32:
+        """Normalize exp * V scale per query row; return the O correction.
 
-        The caller must update the softmax row-sum before this method because it
-        intentionally overwrites ``acc_S_row_exp`` with the V-normalized values.
+        The caller updates row_sum BEFORE overwriting exp. The base tracks the
+        maximum attention-weighted V scale seen so far, in the current row-max
+        units. Decaying the previous base by acc_scale prevents low-attention
+        outliers from permanently shrinking P. Masked columns contribute zero.
+        Each SM100 softmax thread owns one complete row, so no warp reduction
+        or shared block maximum is needed.
         """
-        assert cute.size(acc_S_row_exp.shape) % 2 == 0
-        frg_tile = 32
-        acc_S_row_frg = cute.logical_divide(acc_S_row_exp, cute.make_layout(frg_tile))
-        acc_S_row_converted_frg = cute.logical_divide(
-            acc_S_row_converted, cute.make_layout(frg_tile)
-        )
-        if valid_tokens == cute.size(value_scale):
-            for j in cutlass.range_constexpr(cute.size(acc_S_row_frg, mode=[1])):
-                for k in cutlass.range_constexpr(0, frg_tile, 2):
-                    flat_idx = j * frg_tile + k
-                    col_0 = value_scale_indices[flat_idx][1]
-                    col_1 = value_scale_indices[flat_idx + 1][1]
-                    value_scale_0 = value_scale[col_0]
-                    value_scale_1 = value_scale[col_1]
-                    acc_S_row_frg[k, j] *= value_scale_0 * value_scale_inv
-                    acc_S_row_frg[k + 1, j] *= value_scale_1 * value_scale_inv
-                acc_S_row_converted_frg[None, j].store(
-                    acc_S_row_frg[None, j].load().to(acc_S_row_converted.element_type)
-                )
-        else:
-            for j in cutlass.range_constexpr(cute.size(acc_S_row_frg, mode=[1])):
-                for k in cutlass.range_constexpr(0, frg_tile, 2):
-                    flat_idx = j * frg_tile + k
-                    col_0 = value_scale_indices[flat_idx][1]
-                    col_1 = value_scale_indices[flat_idx + 1][1]
-                    value_scale_0 = value_scale[col_0] if col_0 < valid_tokens else Float32(0.0)
-                    value_scale_1 = value_scale[col_1] if col_1 < valid_tokens else Float32(0.0)
-                    acc_S_row_frg[k, j] *= value_scale_0 * value_scale_inv
-                    acc_S_row_frg[k + 1, j] *= value_scale_1 * value_scale_inv
-                acc_S_row_converted_frg[None, j].store(
-                    acc_S_row_frg[None, j].load().to(acc_S_row_converted.element_type)
-                )
+        assert self.v_scale_base is not None
+        exp_offset_scale = Float32(2.0**self.max_offset)
+        for i in cutlass.range_constexpr(cute.size(acc_S_row_exp)):
+            col = value_scale_indices[i][1]
+            scale = value_scale[col] if col < valid_tokens else Float32(0.0)
+            acc_S_row_exp[i] *= scale / exp_offset_scale
+        old_base_rescaled = self.v_scale_base[0] * acc_scale
+        new_base = self._compute_row_max(acc_S_row_exp.load(), init_val=old_base_rescaled)
+        # Persist zero for an empty row, but never divide by it. A later block
+        # can make the row nonempty, without inheriting an artificial base of 1.
+        self.v_scale_base[0] = new_base
+        safe_base = new_base if new_base > 0.0 else Float32(1.0)
+        inv_base = cute.arch.rcp_approx(safe_base)
+        acc_S_row_exp.store(acc_S_row_exp.load() * (exp_offset_scale * inv_base))
+        # This ratio stays in [0, 1], including when row_max increases and the
+        # base decreases. The correction warp's scale < 1 predicate remains valid.
+        return old_base_rescaled * inv_base
 
     @cute.jit
     def scale_apply_exp2_convert(
