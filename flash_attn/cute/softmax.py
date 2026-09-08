@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 import cutlass
 import cutlass.cute as cute
-from cutlass import Float32, Boolean
+from cutlass import Float32, Int32, Boolean
 
 from quack import layout_utils
 import flash_attn.cute.utils as utils
@@ -250,6 +250,9 @@ class Softmax(ParamsBase):
 class SoftmaxSm100(Softmax):
     rescale_threshold: cutlass.Constexpr[float] = 0.0
     max_offset: cutlass.Constexpr[int] = 0
+    # One-element register tensor so updates made in an inlined softmax step
+    # remain loop-carried state, just like row_max and row_sum.
+    v_scale_base: cute.Tensor | None = None
 
     @staticmethod
     def create(
@@ -257,11 +260,17 @@ class SoftmaxSm100(Softmax):
         rescale_threshold: cutlass.Constexpr[float] = 0.0,
         softmax_scale: Float32 | None = None,
         max_offset: cutlass.Constexpr[int] = 0,
+        track_v_scale_base: cutlass.Constexpr[bool] = False,
     ):
         num_rows = 1
         arch = 100
         row_max = cute.make_rmem_tensor(num_rows, Float32)
         row_sum = cute.make_rmem_tensor(num_rows, Float32)
+        if cutlass.const_expr(track_v_scale_base):
+            v_scale_base = cute.make_rmem_tensor(1, Float32)
+            v_scale_base.fill(0.0)
+        else:
+            v_scale_base = None
         return SoftmaxSm100(
             scale_log2,
             num_rows,
@@ -271,6 +280,7 @@ class SoftmaxSm100(Softmax):
             softmax_scale,
             rescale_threshold=rescale_threshold,
             max_offset=max_offset,
+            v_scale_base=v_scale_base,
         )
 
     @cute.jit
@@ -393,6 +403,92 @@ class SoftmaxSm100(Softmax):
             acc_S_row_converted_frg[None, j].store(
                 acc_S_row_frg[None, j].load().to(acc_S_row_converted.element_type)
             )
+
+    @cute.jit
+    def apply_exp2(
+        self,
+        acc_S_row: cute.Tensor,
+        ex2_emu_freq: cutlass.Constexpr[int] = 0,
+        ex2_emu_res: cutlass.Constexpr[int] = 4,
+        ex2_emu_start_frg: cutlass.Constexpr[int] = 0,
+    ):
+        """Apply exp2 in-place while retaining the FP32 values for row-sum."""
+        assert cute.size(acc_S_row.shape) % 2 == 0, "acc_S_row must have an even number of elements"
+        frg_tile = 32
+        assert frg_tile % 2 == 0
+        frg_cnt = cute.size(acc_S_row) // frg_tile
+        assert cute.size(acc_S_row) % frg_tile == 0
+        acc_S_row_frg = cute.logical_divide(acc_S_row, cute.make_layout(frg_tile))
+        for j in cutlass.range_constexpr(frg_cnt):
+            for k in cutlass.range_constexpr(0, cute.size(acc_S_row_frg, mode=[0]), 2):
+                # acc_S_row_frg[k, j] = cute.math.exp2(acc_S_row_frg[k, j], fastmath=True)
+                # acc_S_row_frg[k + 1, j] = cute.math.exp2(acc_S_row_frg[k + 1, j], fastmath=True)
+                if cutlass.const_expr(ex2_emu_freq == 0):
+                    acc_S_row_frg[k, j] = cute.math.exp2(acc_S_row_frg[k, j], fastmath=True)
+                    acc_S_row_frg[k + 1, j] = cute.math.exp2(acc_S_row_frg[k + 1, j], fastmath=True)
+                else:
+                    if cutlass.const_expr(
+                        k % ex2_emu_freq < ex2_emu_freq - ex2_emu_res
+                        or j >= frg_cnt - 1
+                        or j < ex2_emu_start_frg
+                    ):
+                        acc_S_row_frg[k, j] = cute.math.exp2(acc_S_row_frg[k, j], fastmath=True)
+                        acc_S_row_frg[k + 1, j] = cute.math.exp2(
+                            acc_S_row_frg[k + 1, j], fastmath=True
+                        )
+                    else:
+                        # acc_S_row_frg[k, j], acc_S_row_frg[k + 1, j] = utils.e2e_asm2(acc_S_row_frg[k, j], acc_S_row_frg[k + 1, j])
+                        acc_S_row_frg[k, j], acc_S_row_frg[k + 1, j] = utils.ex2_emulation_2(
+                            acc_S_row_frg[k, j], acc_S_row_frg[k + 1, j]
+                        )
+
+    @cute.jit
+    def apply_value_scale_convert(
+        self,
+        acc_S_row_exp: cute.Tensor,
+        acc_S_row_converted: cute.Tensor,
+        value_scale: cute.Tensor,
+        value_scale_indices: cute.Tensor,
+        value_scale_inv: Float32,
+        valid_tokens: Int32,
+    ):
+        """Scale FP32 probabilities for P@V, then convert to the MMA dtype.
+
+        The caller must update the softmax row-sum before this method because it
+        intentionally overwrites ``acc_S_row_exp`` with the V-normalized values.
+        """
+        assert cute.size(acc_S_row_exp.shape) % 2 == 0
+        frg_tile = 32
+        acc_S_row_frg = cute.logical_divide(acc_S_row_exp, cute.make_layout(frg_tile))
+        acc_S_row_converted_frg = cute.logical_divide(
+            acc_S_row_converted, cute.make_layout(frg_tile)
+        )
+        if valid_tokens == cute.size(value_scale):
+            for j in cutlass.range_constexpr(cute.size(acc_S_row_frg, mode=[1])):
+                for k in cutlass.range_constexpr(0, frg_tile, 2):
+                    flat_idx = j * frg_tile + k
+                    col_0 = value_scale_indices[flat_idx][1]
+                    col_1 = value_scale_indices[flat_idx + 1][1]
+                    value_scale_0 = value_scale[col_0]
+                    value_scale_1 = value_scale[col_1]
+                    acc_S_row_frg[k, j] *= value_scale_0 * value_scale_inv
+                    acc_S_row_frg[k + 1, j] *= value_scale_1 * value_scale_inv
+                acc_S_row_converted_frg[None, j].store(
+                    acc_S_row_frg[None, j].load().to(acc_S_row_converted.element_type)
+                )
+        else:
+            for j in cutlass.range_constexpr(cute.size(acc_S_row_frg, mode=[1])):
+                for k in cutlass.range_constexpr(0, frg_tile, 2):
+                    flat_idx = j * frg_tile + k
+                    col_0 = value_scale_indices[flat_idx][1]
+                    col_1 = value_scale_indices[flat_idx + 1][1]
+                    value_scale_0 = value_scale[col_0] if col_0 < valid_tokens else Float32(0.0)
+                    value_scale_1 = value_scale[col_1] if col_1 < valid_tokens else Float32(0.0)
+                    acc_S_row_frg[k, j] *= value_scale_0 * value_scale_inv
+                    acc_S_row_frg[k + 1, j] *= value_scale_1 * value_scale_inv
+                acc_S_row_converted_frg[None, j].store(
+                    acc_S_row_frg[None, j].load().to(acc_S_row_converted.element_type)
+                )
 
     @cute.jit
     def scale_apply_exp2_convert(

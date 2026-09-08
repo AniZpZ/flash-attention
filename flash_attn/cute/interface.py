@@ -403,6 +403,8 @@ def _flash_attn_fwd(
     output_scale: Optional[torch.Tensor] = None,
     compile_only: bool = False,
     fp8_kv_dequant: bool = False,
+    kv_scale_cache: Optional[torch.Tensor] = None,
+    kv_scale_mode: Optional[str] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
     """Forward pass for FlashAttention.
 
@@ -421,6 +423,11 @@ def _flash_attn_fwd(
         output_scale: 0-d FP32 GPU tensor. Presence opts into the static per-tensor
             FP8 (e4m3fn) fused-quant output: the kernel writes FP8 with
             dequant = out_fp8 * output_scale. SM100/SM110 only.
+        kv_scale_cache: FP32 per-token-head K/V scale plane with shape
+            (num_pages, num_kv_heads, 2, 128). The scale-kind dimension is
+            ordered as K, V. This is a forward-only FA4/SM100 paged-KV feature.
+        kv_scale_mode: None or ``"per_token_head"``. Supplying
+            ``kv_scale_cache`` without a mode selects ``"per_token_head"``.
         compile_only: If True, compile the selected kernel and return without
             launching it.
     """
@@ -552,6 +559,69 @@ def _flash_attn_fwd(
         pack_gqa = qhead_per_kvhead > 1
 
     is_fp8 = v.dtype in (torch.float8_e4m3fn, torch.float8_e5m2) and not fp8_kv_dequant
+    if kv_scale_cache is not None and kv_scale_mode is None:
+        kv_scale_mode = "per_token_head"
+    assert kv_scale_mode in (None, "per_token_head"), (
+        f"unsupported kv_scale_mode={kv_scale_mode!r}; expected None or 'per_token_head'"
+    )
+    per_token_head_kv = kv_scale_mode == "per_token_head"
+    if per_token_head_kv:
+        assert kv_scale_cache is not None, (
+            "kv_scale_mode='per_token_head' requires kv_scale_cache"
+        )
+        assert arch // 10 == 10, (
+            "per-token-head FP8 KV scales require FA4 on compute capability 10.x"
+        )
+        assert page_table is not None, (
+            "per-token-head FP8 KV scales require paged KV (page_table)"
+        )
+        assert page_size == 128, (
+            f"per-token-head FP8 KV scales require page_size=128; got {page_size}"
+        )
+        assert head_dim == 128 and head_dim_v == 128, (
+            "per-token-head FP8 KV scales require head_dim=head_dim_v=128; "
+            f"got ({head_dim}, {head_dim_v})"
+        )
+        assert qv is None and gather_kv_indices is None, (
+            "per-token-head FP8 KV scales do not support MLA/qv or gather KV"
+        )
+        assert k is not None, "per-token-head FP8 KV scales require a K cache"
+        assert block_sparse_tensors is None, (
+            "per-token-head FP8 KV scales do not support block sparsity"
+        )
+        assert output_scale is None, (
+            "per-token-head FP8 KV scales do not support fused FP8 output"
+        )
+        assert q.dtype == k.dtype == v.dtype == torch.float8_e4m3fn, (
+            "per-token-head FP8 KV scales require FP8 E4M3 Q/K/V"
+        )
+        assert k_descale is None and v_descale is None, (
+            "per-token-head FP8 KV scales replace static k_descale/v_descale; "
+            "only q_descale may be supplied"
+        )
+        assert q_descale is not None, (
+            "per-token-head FP8 KV scales require a static FP32 q_descale"
+        )
+        _validate_tensor(
+            kv_scale_cache,
+            "kv_scale_cache",
+            (num_pages, num_head_kv, 2, page_size),
+            torch.float32,
+            v.device,
+        )
+        assert kv_scale_cache.stride(-1) == 1 and kv_scale_cache.stride(-2) == page_size, (
+            "kv_scale_cache [K/V, token] planes must be contiguous for the "
+            "1 KiB cp.async.bulk page load"
+        )
+        assert (
+            kv_scale_cache.storage_offset() % 4 == 0
+            and kv_scale_cache.stride(0) % 4 == 0
+            and kv_scale_cache.stride(1) % 4 == 0
+        ), "kv_scale_cache base/page/head offsets must preserve 16-byte alignment"
+    else:
+        assert kv_scale_cache is None, (
+            "kv_scale_cache requires kv_scale_mode='per_token_head'"
+        )
     requires_grad = any(t is not None and t.requires_grad for t in [q, k, v, qv])
     if is_fp8 and requires_grad:
         raise NotImplementedError("FA4 CuTe FP8 backward is not supported yet (forward-only).")
@@ -663,6 +733,10 @@ def _flash_attn_fwd(
     else:
         fwd_cfg = FwdConfig(tile_mn[0], tile_mn[1], fwd_cfg.mma_pv_is_rs, fwd_cfg.intra_wg_overlap)
     tile_m, tile_n = fwd_cfg.m_block_size, fwd_cfg.n_block_size
+    if per_token_head_kv:
+        assert tile_n == 128, (
+            f"per-token-head FP8 KV scales require tile_n=128; got {tile_n}"
+        )
     if mma_pv_is_rs is None:
         mma_pv_is_rs = fwd_cfg.mma_pv_is_rs
     if intra_wg_overlap is None:
@@ -752,6 +826,7 @@ def _flash_attn_fwd(
         and int(math.ceil(head_dim_v / 16) * 16) == 128
         and seqlen_q_packgqa > 2 * tile_m
         and (tile_m % qhead_per_kvhead == 0 or not pack_gqa)
+        and not per_token_head_kv
     )
 
     # hd=256 2CTA forward uses dedicated kernel (Blackwell family)
@@ -923,6 +998,7 @@ def _flash_attn_fwd(
         fa_logging.get_fa_log_level(),
         output_quant_key,
         fp8_kv_dequant,
+        per_token_head_kv,
         # fp8_kv_dequant forces compute dtype = fp16, so the Q/O tensor dtypes (which the
         # kernel derives from mQ/mO and which select the in-kernel narrow/widen) are no
         # longer captured by `dtype` above -- key on them explicitly. Redundant elsewhere.
@@ -974,6 +1050,11 @@ def _flash_attn_fwd(
             if q_descale_tensor is not None
             or k_descale_tensor is not None
             or v_descale_tensor is not None
+            else None
+        )
+        kv_scale_cache_tensor = (
+            to_cute_tensor(kv_scale_cache, assumed_align=16, leading_dim=3)
+            if kv_scale_cache is not None
             else None
         )
 
@@ -1147,6 +1228,7 @@ def _flash_attn_fwd(
                         use_clc_scheduler=use_clc_scheduler,
                         # SplitKV: forward writes FP32 partials, combine does the fold.
                         output_quant_key=output_quant_key if not is_split_kv else None,
+                        per_token_head_kv=per_token_head_kv,
                     )
         elif arch // 10 == 12:
             # SM120 (Blackwell GeForce / DGX Spark): uses SM80 MMA with SM120 SMEM capacity
@@ -1221,6 +1303,8 @@ def _flash_attn_fwd(
             ]
             if arch // 10 in [10, 11]:
                 compile_args.append(descale_tensors_tensor)
+                if not use_dedicated_hd256_kernel:
+                    compile_args.append(kv_scale_cache_tensor)
             compile_args.extend([
                 sparse_tensors,
                 AuxData(cute_aux_tensors, aux_scalars),
@@ -1307,6 +1391,8 @@ def _flash_attn_fwd(
             ]
             if arch // 10 in [10, 11]:
                 call_args.append(descale_tensors)
+                if not use_dedicated_hd256_kernel:
+                    call_args.append(kv_scale_cache)
             call_args.extend([
                 (
                     normalized_block_sparse_tensors.mask_block_cnt,

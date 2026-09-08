@@ -32,6 +32,10 @@ class NamedBarrierFwdSm100(enum.IntEnum):
     SoftmaxStatsW5 = enum.auto()
     SoftmaxStatsW6 = enum.auto()
     SoftmaxStatsW7 = enum.auto()
+    # Per-token-head FP8 KV V-max broadcast. Each softmax warpgroup owns one
+    # barrier while both groups share the separately pipelined scale tiles.
+    KVScaleStage0 = enum.auto()
+    KVScaleStage1 = enum.auto()
 
 
 class NamedBarrierBwd(enum.IntEnum):

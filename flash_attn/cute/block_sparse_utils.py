@@ -870,6 +870,7 @@ def softmax_block_sparse_sm100(
     mma_si_consumer_phase: Int32,
     si_corr_producer_phase: Int32,
     s0_s1_sequence_phase: Int32,
+    kv_scale_consumer_state,
     pipeline_sm_stats: cutlass.pipeline.PipelineAsync,
     sm_stats_barrier: cutlass.pipeline.NamedBarrier,
     q_stage: cutlass.Constexpr,
@@ -909,10 +910,12 @@ def softmax_block_sparse_sm100(
                 mma_si_consumer_phase,
                 si_corr_producer_phase,
                 s0_s1_sequence_phase,
+                kv_scale_consumer_state,
             ) = softmax_step(
                 mma_si_consumer_phase,
                 si_corr_producer_phase,
                 s0_s1_sequence_phase,
+                kv_scale_consumer_state,
                 mask_n_block,
                 is_first=True,
                 mask_fn=partial(mask_fn, mask_seqlen=True, check_q_boundary=check_m_boundary),
@@ -923,10 +926,12 @@ def softmax_block_sparse_sm100(
                     mma_si_consumer_phase,
                     si_corr_producer_phase,
                     s0_s1_sequence_phase,
+                    kv_scale_consumer_state,
                 ) = softmax_step(
                     mma_si_consumer_phase,
                     si_corr_producer_phase,
                     s0_s1_sequence_phase,
+                    kv_scale_consumer_state,
                     mask_n_block,
                     mask_fn=partial(mask_fn, mask_seqlen=False, check_q_boundary=check_m_boundary),
                 )
@@ -938,10 +943,12 @@ def softmax_block_sparse_sm100(
                     mma_si_consumer_phase,
                     si_corr_producer_phase,
                     s0_s1_sequence_phase,
+                    kv_scale_consumer_state,
                 ) = softmax_step(
                     mma_si_consumer_phase,
                     si_corr_producer_phase,
                     s0_s1_sequence_phase,
+                    kv_scale_consumer_state,
                     full_n_block,
                     is_first=True,
                     mask_fn=partial(
@@ -953,10 +960,12 @@ def softmax_block_sparse_sm100(
                     mma_si_consumer_phase,
                     si_corr_producer_phase,
                     s0_s1_sequence_phase,
+                    kv_scale_consumer_state,
                 ) = softmax_step(
                     mma_si_consumer_phase,
                     si_corr_producer_phase,
                     s0_s1_sequence_phase,
+                    kv_scale_consumer_state,
                     full_n_block,
                     is_first=False,
                     mask_fn=partial(
@@ -969,10 +978,12 @@ def softmax_block_sparse_sm100(
                     mma_si_consumer_phase,
                     si_corr_producer_phase,
                     s0_s1_sequence_phase,
+                    kv_scale_consumer_state,
                 ) = softmax_step(
                     mma_si_consumer_phase,
                     si_corr_producer_phase,
                     s0_s1_sequence_phase,
+                    kv_scale_consumer_state,
                     full_n_block,
                     mask_fn=partial(
                         mask_fn_none, mask_seqlen=False, check_q_boundary=check_m_boundary
@@ -983,6 +994,7 @@ def softmax_block_sparse_sm100(
         mma_si_consumer_phase,
         si_corr_producer_phase,
         s0_s1_sequence_phase,
+        kv_scale_consumer_state,
         total_block_cnt == 0,
     )
 
